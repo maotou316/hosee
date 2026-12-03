@@ -363,8 +363,14 @@ pub struct App {
     history_nav: bool,
     path_edit: String,
     subdirs: Vec<PathBuf>,
+    /// 完全沒有內容的子資料夾：縮圖格用不同顏色標示，按 Delete 免確認直接刪
+    empty_dirs: HashSet<PathBuf>,
     all_files: Vec<FileEntry>,
     files: Vec<FileEntry>,
+    /// 不是影像的檔案（影片、文件等）：數量與總大小。不顯示在縮圖格，但要讓人知道資料夾不是空的
+    other_files: (usize, u64),
+    /// 隱藏的子資料夾數：不顯示，但資料夾不能因此被說成是空的
+    hidden_dirs: usize,
     /// 縮圖格的選取位置：前 `subdirs.len()` 格是子資料夾，其後是檔案
     sel: Option<usize>,
     /// 多選的格子索引；`sel` 是其中的焦點格（屬性面板、Shift 點選的起點）
@@ -401,7 +407,13 @@ pub struct App {
     show_info: bool,
 
     info_cache: Option<(PathBuf, Vec<(String, String)>)>,
-    confirm_delete: Option<Vec<PathBuf>>,
+    /// 等待確認的永久刪除（Shift+Delete）：目標與它是不是資料夾（開確認框當下記下，之後切目錄也不會判斷錯）。
+    /// 一般 Delete 直接進資源回收筒，不必確認
+    confirm_delete: Option<Vec<(PathBuf, bool)>>,
+    /// 刪除鍵按下後還沒放開：按住時的鍵盤連發不再刪下一張
+    delete_held: bool,
+    /// 最後點的是左側樹狀列：這時 Delete 刪的是目前所在的資料夾，而不是縮圖區選取的項目
+    tree_focus: bool,
     status: String,
     last_title: String,
 
@@ -428,6 +440,45 @@ pub struct App {
 }
 
 // ───────────────────────── 純函式 ─────────────────────────
+
+/// 刪除方式
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// 送進資源回收筒
+    Trash,
+    /// 直接從磁碟移除，資料夾連同內容
+    Permanent,
+}
+
+fn remove_paths(paths: &[PathBuf], how: Removal) -> Result<(), String> {
+    if how == Removal::Trash {
+        return trash::delete_all(paths).map_err(|e| e.to_string());
+    }
+    for path in paths {
+        let result = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+        result.map_err(|e| format!("{}：{e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// 資料夾內容：子資料夾（含壓縮檔）、影像，以及沒顯示出來的東西。
+#[derive(Default)]
+struct Listing {
+    subdirs: Vec<PathBuf>,
+    files: Vec<FileEntry>,
+    /// 其他檔案（影片、文件…）的個數與總大小
+    other_files: (usize, u64),
+    hidden_dirs: usize,
+}
+
+/// 進資源回收筒的可以復原，狀態列順便提示。
+fn undo_hint(how: Removal) -> &'static str {
+    if how == Removal::Trash { "（Ctrl+Z 可以復原）" } else { "" }
+}
+
+fn removed_word(how: Removal) -> &'static str {
+    if how == Removal::Trash { "移到資源回收筒" } else { "永久刪除" }
+}
 
 /// 自然排序：數字段照數值比（`2.jpg` 排在 `10.jpg` 前面），其餘不分大小寫。
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
@@ -526,6 +577,11 @@ fn is_hidden(md: &std::fs::Metadata) -> bool {
         let _ = md;
         false
     }
+}
+
+/// 資料夾裡完全沒有東西（連隱藏檔都沒有）；讀不到的當成非空，以免誤刪不經確認。
+fn is_empty_dir(dir: &Path) -> bool {
+    std::fs::read_dir(dir).map(|mut it| it.next().is_none()).unwrap_or(false)
 }
 
 fn list_subdirs(dir: &Path) -> Vec<PathBuf> {
@@ -722,6 +778,9 @@ impl App {
             history_nav: false,
             path_edit: String::new(),
             subdirs: Vec::new(),
+            empty_dirs: HashSet::new(),
+            other_files: (0, 0),
+            hidden_dirs: 0,
             all_files: Vec::new(),
             files: Vec::new(),
             sel: None,
@@ -753,6 +812,8 @@ impl App {
             show_info: false,
             info_cache: None,
             confirm_delete: None,
+            delete_held: false,
+            tree_focus: false,
             status: String::new(),
             last_title: String::new(),
             group_by_date: false,
@@ -794,18 +855,17 @@ impl App {
 
     // ── 資料夾 ──
 
-    /// 讀資料夾（或壓縮檔）內容：（子資料夾與壓縮檔, 影像檔）。
-    fn read_listing(&self, dir: &Path) -> Result<(Vec<PathBuf>, Vec<FileEntry>), String> {
-        let mut subdirs = Vec::new();
-        let mut files = Vec::new();
+    /// 讀資料夾（或壓縮檔）內容。
+    fn read_listing(&self, dir: &Path) -> Result<Listing, String> {
+        let mut listing = Listing::default();
         if archive::is_archive(dir) {
             let entries = archive::list(dir).map_err(|e| format!("{e:#}"))?;
             let mtime = std::fs::metadata(dir).map(|m| mtime_secs(&m)).unwrap_or(0);
             for entry in entries {
                 let path = entry.inner.split('/').fold(dir.to_path_buf(), |p, part| p.join(part));
-                files.push(FileEntry { path, name: entry.inner, size: entry.size, mtime, rating: 0, taken: None });
+                listing.files.push(FileEntry { path, name: entry.inner, size: entry.size, mtime, rating: 0, taken: None });
             }
-            return Ok((subdirs, files));
+            return Ok(listing);
         }
         let entries = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
         let ratings = self.catalog.ratings(dir);
@@ -814,22 +874,27 @@ impl App {
             let Ok(md) = entry.metadata() else { continue };
             let path = entry.path();
             if md.is_dir() {
-                if !is_hidden(&md) {
-                    subdirs.push(path);
+                if is_hidden(&md) {
+                    listing.hidden_dirs += 1;
+                } else {
+                    listing.subdirs.push(path);
                 }
             } else if archive::EXTENSIONS.contains(&extension_lower(&path).as_str()) {
-                subdirs.push(path);
+                listing.subdirs.push(path);
             } else if decode::is_supported(&path) {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let key = name.to_lowercase();
                 let rating = ratings.get(&key).copied().unwrap_or(0);
                 let (size, mtime) = (md.len(), mtime_secs(&md));
                 let taken = taken.get(&key).filter(|t| t.size == size && t.mtime == mtime).and_then(|t| t.value);
-                files.push(FileEntry { path, name, size, mtime, rating, taken });
+                listing.files.push(FileEntry { path, name, size, mtime, rating, taken });
+            } else {
+                listing.other_files.0 += 1;
+                listing.other_files.1 += md.len();
             }
         }
-        subdirs.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
-        Ok((subdirs, files))
+        listing.subdirs.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+        Ok(listing)
     }
 
     /// 目前看的是不是壓縮檔裡面（唯讀）。
@@ -847,7 +912,7 @@ impl App {
     }
 
     fn load_dir(&mut self, dir: &Path) {
-        let (subdirs, files) = match self.read_listing(dir) {
+        let Listing { subdirs, files, other_files, hidden_dirs } = match self.read_listing(dir) {
             Ok(listing) => listing,
             Err(e) => {
                 self.status = format!("無法開啟 {}：{e}", dir.display());
@@ -863,8 +928,11 @@ impl App {
         }
         self.dir = dir.to_path_buf();
         self.path_edit = dir.to_string_lossy().into_owned();
+        self.empty_dirs = subdirs.iter().filter(|d| is_empty_dir(d)).cloned().collect();
         self.subdirs = subdirs;
         self.all_files = files;
+        self.other_files = other_files;
+        self.hidden_dirs = hidden_dirs;
         self.fill_taken();
         self.files = sort_filter(&self.all_files, self.sort, self.sort_desc, self.min_rating);
         self.select_one(None);
@@ -918,7 +986,7 @@ impl App {
 
     /// 重新讀目前的資料夾，但保留選取、捲動位置、檢視中的那張與還能用的縮圖（自動更新、檔案操作之後用）。
     fn refresh_dir(&mut self, ctx: &egui::Context) {
-        let Ok((subdirs, files)) = self.read_listing(&self.dir.clone()) else {
+        let Ok(Listing { subdirs, files, other_files, hidden_dirs }) = self.read_listing(&self.dir.clone()) else {
             // 資料夾本身不見了：退回上一層還在的資料夾
             if let Some(parent) = self.dir.ancestors().skip(1).find(|p| p.is_dir()).map(Path::to_path_buf) {
                 if self.mode == Mode::View {
@@ -933,8 +1001,11 @@ impl App {
         let viewing = (self.mode == Mode::View).then(|| self.files.get(self.view_idx).map(|f| f.path.clone())).flatten();
         let old: HashMap<PathBuf, (u64, i64)> = self.all_files.iter().map(|f| (f.path.clone(), (f.size, f.mtime))).collect();
 
+        self.empty_dirs = subdirs.iter().filter(|d| is_empty_dir(d)).cloned().collect();
         self.subdirs = subdirs;
         self.all_files = files;
+        self.other_files = other_files;
+        self.hidden_dirs = hidden_dirs;
         self.fill_taken();
         self.files = sort_filter(&self.all_files, self.sort, self.sort_desc, self.min_rating);
         let changed: HashSet<PathBuf> = old
@@ -1083,6 +1154,18 @@ impl App {
             .iter()
             .filter_map(|i| self.files.get(i.checked_sub(base)?))
             .map(|f| f.path.clone())
+            .collect()
+    }
+
+    /// 多選的全部項目（子資料夾與檔案），依格子順序。
+    fn picked_paths(&self) -> Vec<PathBuf> {
+        let base = self.subdirs.len();
+        self.picked
+            .iter()
+            .filter_map(|&i| match i.checked_sub(base) {
+                None => self.subdirs.get(i).cloned(),
+                Some(f) => self.files.get(f).map(|f| f.path.clone()),
+            })
             .collect()
     }
 
@@ -1288,44 +1371,95 @@ impl App {
         }
     }
 
-    /// 管理模式的多選刪除：一次送進資源回收筒，清單也只整理一次。
-    fn delete_many(&mut self, paths: Vec<PathBuf>) {
+    /// 管理模式的刪除（檔案與子資料夾都可以）：一次刪完，清單也只整理一次。
+    /// 進資源回收筒的可以 Ctrl+Z 復原。
+    fn delete_many(&mut self, paths: Vec<PathBuf>, how: Removal) {
         if self.refuse_in_archive() {
             return;
         }
         let ratings = self.ratings_of(&paths);
-        if let Err(e) = trash::delete_all(&paths) {
+        if let Err(e) = remove_paths(&paths, how) {
             // 可能只刪了一部分，重讀資料夾才知道還剩哪些
             let dir = self.dir.clone();
+            self.tree_children.remove(&dir);
             self.load_dir(&dir);
             self.status = format!("刪除失敗：{e}");
             return;
         }
-        let gone: std::collections::HashSet<&PathBuf> = paths.iter().collect();
-        let first = self.files.iter().position(|f| gone.contains(&f.path)).unwrap_or(0);
+        self.status = format!("已將 {} 個項目{}{}", paths.len(), removed_word(how), undo_hint(how));
+        if how == Removal::Trash {
+            self.undo_push_with(Undo::Trashed(paths.clone()), ratings);
+        }
+        self.forget_deleted(&paths);
+    }
+
+    /// 免確認刪空資料夾：用 `remove_dir`，資料夾在這之間被放進東西就會失敗，不會連內容一起刪。
+    /// 刪不掉的（已不是空的、讀不到）改走確認框。
+    fn delete_empty_dirs(&mut self, paths: Vec<PathBuf>) {
+        let (done, failed): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| std::fs::remove_dir(p).is_ok());
+        if !done.is_empty() {
+            self.status = format!("已刪除 {} 個空資料夾", done.len());
+            self.forget_deleted(&done);
+        }
+        if !failed.is_empty() {
+            self.empty_dirs.retain(|d| !failed.contains(d));
+            self.confirm_delete = Some(failed.into_iter().map(|p| (p, true)).collect());
+        }
+    }
+
+    /// 已刪掉的項目從清單、快取移除，並選取補上來的那格。
+    fn forget_deleted(&mut self, paths: &[PathBuf]) {
+        // 左側樹狀列下次展開時重讀：被刪項目的上層，以及被刪資料夾（含底下各層）的快取
+        for path in paths {
+            if let Some(parent) = path.parent() {
+                self.tree_children.remove(parent);
+            }
+        }
+        self.tree_children.retain(|k, _| !paths.iter().any(|g| k.starts_with(g)));
+        // 確認框開著時切進了要刪的資料夾：退到還在的上層
+        if let Some(deleted) = paths.iter().find(|g| self.dir.starts_with(g)) {
+            if let Some(parent) = deleted.parent().map(Path::to_path_buf) {
+                // load_dir 會清掉狀態列，保留剛寫好的刪除結果
+                let status = std::mem::take(&mut self.status);
+                self.load_dir(&parent);
+                self.status = status;
+                return;
+            }
+        }
+        let gone: HashSet<&PathBuf> = paths.iter().collect();
+        // 刪掉的第一格位置，刪完後選它後面補上來的那格
+        let first = self
+            .subdirs
+            .iter()
+            .chain(self.files.iter().map(|f| &f.path))
+            .position(|p| gone.contains(p))
+            .unwrap_or(0);
+        self.subdirs.retain(|d| !gone.contains(d));
+        self.empty_dirs.retain(|d| !gone.contains(d));
         self.all_files.retain(|f| !gone.contains(&f.path));
         self.files.retain(|f| !gone.contains(&f.path));
-        for path in &paths {
+        for path in paths {
             let _ = self.catalog.remove(path);
             self.thumbs.remove(path);
             self.fulls.remove(path);
         }
-        self.status = format!("已將 {} 個檔案移到資源回收筒，Ctrl+Z 可以復原", paths.len());
-        self.undo_push_with(Undo::Trashed(paths.clone()), ratings);
-        let next = self.files.len().checked_sub(1).map(|last| self.subdirs.len() + first.min(last));
-        self.select_one(next);
+        let total = self.subdirs.len() + self.files.len();
+        self.select_one(total.checked_sub(1).map(|last| first.min(last)));
+        self.scroll_to_sel = true;
     }
 
-    fn delete_confirmed(&mut self, ctx: &egui::Context, path: PathBuf) {
+    fn delete_file(&mut self, ctx: &egui::Context, path: PathBuf, how: Removal) {
         if self.refuse_in_archive() {
             return;
         }
         let ratings = self.ratings_of(std::slice::from_ref(&path));
-        if let Err(e) = trash::delete(&path) {
+        if let Err(e) = remove_paths(std::slice::from_ref(&path), how) {
             self.status = format!("刪除失敗：{e}");
             return;
         }
-        self.undo_push_with(Undo::Trashed(vec![path.clone()]), ratings);
+        if how == Removal::Trash {
+            self.undo_push_with(Undo::Trashed(vec![path.clone()]), ratings);
+        }
         let _ = self.catalog.remove(&path);
         let was_view = self.mode == Mode::View;
         let index = self.files.iter().position(|f| f.path == path).unwrap_or(0);
@@ -1333,7 +1467,7 @@ impl App {
         self.files.retain(|f| f.path != path);
         self.thumbs.remove(&path);
         self.fulls.remove(&path);
-        self.status = format!("已移到資源回收筒：{}（Ctrl+Z 可以復原）", path.display());
+        self.status = format!("已{}：{}{}", removed_word(how), path.display(), undo_hint(how));
 
         if self.files.is_empty() {
             self.select_one(None);
@@ -1748,6 +1882,30 @@ impl App {
             return false;
         }
         true
+
+    }
+
+    /// 這一格按的刪除鍵：`Some(false)` 是 Delete（進資源回收筒），`Some(true)` 是 Shift+Delete（永久刪除）。
+    /// 按住不放的連發只算第一下，放開才能再刪（放開在 `update` 每一格檢查）。
+    fn delete_key(&mut self, ctx: &egui::Context) -> Option<bool> {
+        let request = ctx.input(|i| {
+            // Windows 上 egui-winit 把 Shift+Delete 當成「剪下」，只送出 Event::Cut、不送 Delete 按下（放開仍會送）；
+            // Ctrl+X 也是 Event::Cut，靠「有 Shift、沒有 Ctrl」分辨
+            let shift_delete_as_cut =
+                i.modifiers.shift && !i.modifiers.command && i.events.iter().any(|e| matches!(e, egui::Event::Cut));
+            if shift_delete_as_cut || (i.modifiers.shift && i.key_pressed(Key::Delete)) {
+                Some(true)
+            } else if i.key_pressed(Key::Delete) {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        let request = request.filter(|_| !self.delete_held);
+        if request.is_some() {
+            self.delete_held = true;
+        }
+        request
     }
 
     fn keys_view(&mut self, ctx: &egui::Context) {
@@ -1812,8 +1970,15 @@ impl App {
         if pressed(Key::F) || pressed(Key::F11) {
             self.set_fullscreen(ctx, !self.fullscreen);
         }
-        if pressed(Key::Delete) && !self.refuse_in_archive() {
-            self.confirm_delete = self.current_file().map(|f| vec![f.path.clone()]);
+        match self.delete_key(ctx) {
+            Some(_) if self.refuse_in_archive() => {}
+            Some(false) => {
+                if let Some(path) = self.current_file().map(|f| f.path.clone()) {
+                    self.delete_file(ctx, path, Removal::Trash);
+                }
+            }
+            Some(true) => self.confirm_delete = self.current_file().map(|f| vec![(f.path.clone(), false)]),
+            None => {}
         }
         if pressed(Key::Escape) || pressed(Key::Enter) {
             self.leave_view(ctx);
@@ -1842,6 +2007,12 @@ impl App {
             }
             return;
         }
+        if self.tree_focus {
+            if let Some(permanent) = self.delete_key(ctx) {
+                self.delete_current_dir(permanent);
+                return;
+            }
+        }
         if total == 0 {
             return;
         }
@@ -1867,10 +2038,13 @@ impl App {
             target = Some(total - 1);
         }
         if let Some(target) = target {
+            // 在縮圖區移動選取：Delete 回到作用在縮圖區
+            self.tree_focus = false;
             self.select_one(Some(target.min(total - 1)));
             self.scroll_to_sel = true;
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::A)) {
+            self.tree_focus = false;
             self.picked = (0..total).collect();
             // 焦點放在第一個檔案上（沒有檔案才落在子資料夾），屬性面板才看得到東西
             self.sel = self.sel.or(Some(self.subdirs.len().min(total - 1)));
@@ -1881,8 +2055,49 @@ impl App {
                 self.activate(ctx, sel);
             }
         }
-        if pressed(Key::Delete) && !self.refuse_in_archive() {
-            self.confirm_delete = Some(self.picked_files()).filter(|paths| !paths.is_empty());
+        if let Some(permanent) = self.delete_key(ctx) {
+            if self.refuse_in_archive() {
+                return;
+            }
+            let paths = self.picked_paths();
+            if paths.is_empty() {
+                return;
+            }
+            if !permanent {
+                // Delete 進資源回收筒救得回來，不必確認
+                self.delete_many(paths, Removal::Trash);
+            } else if paths.iter().all(|p| self.empty_dirs.contains(p)) {
+                // 只選了空資料夾：沒東西會丟，永久刪除也免確認；期間被放進東西的會改走確認框
+                self.delete_empty_dirs(paths);
+            } else {
+                let targets = paths
+                    .into_iter()
+                    .map(|p| {
+                        let is_dir = self.subdirs.contains(&p);
+                        (p, is_dir)
+                    })
+                    .collect();
+                self.confirm_delete = Some(targets);
+            }
+        }
+    }
+
+    /// 在左側樹狀列按刪除鍵：刪掉目前所在的資料夾（磁碟根目錄不刪），刪完退到上層。
+    fn delete_current_dir(&mut self, permanent: bool) {
+        let dir = self.dir.clone();
+        if dir.parent().is_none() {
+            self.status = "磁碟根目錄不能刪除".to_owned();
+            return;
+        }
+        // 刪完會退到上層；焦點交回縮圖區，免得再按一次 Delete 連上層也刪掉
+        self.tree_focus = false;
+        if !permanent {
+            self.delete_many(vec![dir], Removal::Trash);
+        } else if self.subdirs.is_empty() && self.all_files.is_empty() {
+            // 看起來是空的：先試 remove_dir，裡面其實有東西（隱藏檔、非影像檔）就改走確認框
+            self.delete_empty_dirs(vec![dir]);
+        } else {
+            self.confirm_delete = Some(vec![(dir, true)]);
         }
     }
 
@@ -2031,7 +2246,27 @@ impl App {
         let total = self.subdirs.len() + self.files.len();
         if total == 0 {
             self.layout = GridLayout::default();
-            ui.centered_and_justified(|ui| ui.label("這個資料夾沒有可顯示的影像"));
+            let (others, other_bytes) = self.other_files;
+            let filtered = self.all_files.len();
+            let hidden_dirs = self.hidden_dirs;
+            ui.centered_and_justified(|ui| {
+                if others == 0 && filtered == 0 && hidden_dirs == 0 {
+                    ui.label("這個資料夾是空的");
+                } else {
+                    // 有東西只是沒顯示：用醒目的顏色，免得誤以為是空資料夾而刪掉
+                    let mut lines = vec!["這個資料夾沒有可顯示的影像，但不是空的".to_owned()];
+                    if filtered > 0 {
+                        lines.push(format!("{filtered} 個影像被評等篩選隱藏"));
+                    }
+                    if others > 0 {
+                        lines.push(format!("另有 {others} 個其他檔案（共 {}），例如影片或文件", format_size(other_bytes)));
+                    }
+                    if hidden_dirs > 0 {
+                        lines.push(format!("另有 {hidden_dirs} 個隱藏資料夾"));
+                    }
+                    ui.colored_label(Color32::from_rgb(230, 170, 80), lines.join("\n"));
+                }
+            });
             return;
         }
 
@@ -2198,7 +2433,14 @@ impl App {
                     let center = image_area.center();
 
                     let (name, rating) = if let Some(dir) = self.subdirs.get(index) {
-                        let (icon, color) = if dir.is_dir() { ("📁", Color32::from_rgb(230, 190, 90)) } else { ("📦", Color32::from_rgb(190, 160, 120)) };
+                        let (icon, color) = if !dir.is_dir() {
+                            ("📦", Color32::from_rgb(190, 160, 120))
+                        } else if self.empty_dirs.contains(dir) {
+                            // 空資料夾畫成灰色，一眼看得出可以直接刪
+                            ("📁", Color32::from_rgb(120, 120, 120))
+                        } else {
+                            ("📁", Color32::from_rgb(230, 190, 90))
+                        };
                         painter.text(center, Align2::CENTER_CENTER, icon, FontId::proportional(self.thumb_size * 0.5), color);
                         (dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), 0)
                     } else {
@@ -2357,6 +2599,9 @@ impl App {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!("{} 個資料夾、{} 個影像", self.subdirs.len(), self.files.len()));
+                if self.other_files.0 > 0 {
+                    ui.label(format!("、{} 個其他檔案（{}）", self.other_files.0, format_size(self.other_files.1)));
+                }
                 if self.files.len() != self.all_files.len() {
                     ui.weak(format!("（已篩選，共 {}）", self.all_files.len()));
                 }
@@ -2379,9 +2624,20 @@ impl App {
                 }
             });
         });
-        egui::SidePanel::left("tree").resizable(true).default_width(240.0).show(ctx, |ui| self.ui_tree(ui));
+        let tree = egui::SidePanel::left("tree").resizable(true).default_width(240.0).show(ctx, |ui| self.ui_tree(ui)).response.rect;
         egui::SidePanel::right("props").resizable(true).default_width(270.0).show(ctx, |ui| self.ui_properties(ui));
-        egui::CentralPanel::default().show(ctx, |ui| self.ui_grid(ui));
+        let grid = egui::CentralPanel::default().show(ctx, |ui| self.ui_grid(ui)).response.rect;
+        // 最後點哪一區，Delete 就作用在哪一區（縮圖區的方向鍵、Ctrl+A 在 keys_manage 交回焦點）
+        if self.confirm_delete.is_none() {
+            let press = ctx.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten());
+            if let Some(p) = press {
+                if tree.contains(p) {
+                    self.tree_focus = true;
+                } else if grid.contains(p) {
+                    self.tree_focus = false;
+                }
+            }
+        }
     }
 
     // ── 檢視模式介面 ──
@@ -2612,24 +2868,37 @@ impl App {
     }
 
     fn ui_confirm_delete(&mut self, ctx: &egui::Context) {
-        let Some(paths) = self.confirm_delete.clone() else {
+        let Some(targets) = self.confirm_delete.clone() else {
             return;
         };
+        let dir_count = targets.iter().filter(|(_, is_dir)| *is_dir).count();
+        let paths: Vec<PathBuf> = targets.into_iter().map(|(p, _)| p).collect();
         let mut decision = None;
-        egui::Window::new("刪除檔案")
+        egui::Window::new("刪除")
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                let file_count = paths.len() - dir_count;
                 if let [path] = paths.as_slice() {
-                    ui.label("要把這個檔案移到資源回收筒嗎？");
+                    let what = if dir_count == 1 { "資料夾（含裡面所有內容）" } else { "檔案" };
+                    ui.label(format!("要永久刪除這個{what}嗎？"));
                     ui.monospace(path.to_string_lossy());
                 } else {
-                    ui.label(format!("要把選取的 {} 個檔案移到資源回收筒嗎？", paths.len()));
+                    let parts: Vec<String> = [(dir_count, "個資料夾"), (file_count, "個檔案")]
+                        .into_iter()
+                        .filter(|(n, _)| *n > 0)
+                        .map(|(n, unit)| format!("{n} {unit}"))
+                        .collect();
+                    ui.label(format!("要永久刪除選取的 {} 嗎？", parts.join("、")));
+                    if dir_count > 0 {
+                        ui.label("資料夾裡的所有內容也會一起刪除。");
+                    }
                 }
+                ui.colored_label(Color32::from_rgb(230, 110, 90), "不會進資源回收筒，刪除後無法復原。");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("移到資源回收筒").clicked() {
+                    if ui.button("永久刪除").clicked() {
                         decision = Some(true);
                     }
                     if ui.button("取消").clicked() {
@@ -2647,13 +2916,19 @@ impl App {
             Some(true) => {
                 self.confirm_delete = None;
                 match <[PathBuf; 1]>::try_from(paths) {
-                    Ok([path]) => self.delete_confirmed(ctx, path),
+                    Ok([path]) if dir_count == 0 => self.delete_file(ctx, path, Removal::Permanent),
+                    Ok([path]) => {
+                        if self.mode == Mode::View {
+                            self.leave_view(ctx);
+                        }
+                        self.delete_many(vec![path], Removal::Permanent);
+                    }
                     Err(paths) => {
                         // 多選刪除只屬於管理模式；確認框開著時若被拖放等操作帶進檢視模式，先退回來
                         if self.mode == Mode::View {
                             self.leave_view(ctx);
                         }
-                        self.delete_many(paths);
+                        self.delete_many(paths, Removal::Permanent);
                     }
                 }
             }
@@ -2928,7 +3203,7 @@ impl App {
             self.select_paths(std::slice::from_ref(&path));
         }
         if let Some(paths) = delete {
-            self.confirm_delete = Some(paths);
+            self.delete_many(paths, Removal::Trash);
         }
         if open && !ctx.input(|i| i.key_pressed(Key::Escape) && self.confirm_delete.is_none()) {
             self.dupes = Some(win);
@@ -3003,6 +3278,15 @@ impl eframe::App for App {
         self.ui_transfer(ctx);
         self.ui_rename(ctx);
         self.finish_drag(ctx);
+        // 放開刪除鍵（或視窗失焦）才解除連發鎖；放在按鍵處理之後，同一格按下又放開也不會卡住，
+        // 確認框開著、沒處理按鍵時放開也照樣解除
+        if ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(e, egui::Event::Key { key: Key::Delete, pressed: false, .. } | egui::Event::WindowFocused(false))
+            })
+        }) {
+            self.delete_held = false;
+        }
 
         let title = match self.mode {
             Mode::View => match self.files.get(self.view_idx) {
@@ -3028,6 +3312,22 @@ mod tests {
 
     fn names(list: &[FileEntry]) -> Vec<&str> {
         list.iter().map(|f| f.name.as_str()).collect()
+    }
+
+    #[test]
+    fn 永久刪除直接移除檔案與整個資料夾() {
+        let root = std::env::temp_dir().join(format!("hosee_rm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("子資料夾");
+        std::fs::create_dir_all(dir.join("更深")).unwrap();
+        std::fs::write(dir.join("更深").join("a.jpg"), b"x").unwrap();
+        let file = root.join("b.jpg");
+        std::fs::write(&file, b"y").unwrap();
+        remove_paths(&[file.clone(), dir.clone()], Removal::Permanent).unwrap();
+        assert!(!file.exists() && !dir.exists());
+        // 已經不存在的路徑要回報失敗，不能默默當成功
+        assert!(remove_paths(&[file], Removal::Permanent).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -3409,13 +3709,39 @@ mod gui_tests {
         click(&mut h, pos);
         h.press_key(Key::Delete);
         h.step();
-        assert!(h.state().confirm_delete.is_some());
-        h.press_key(Key::Enter);
-        h.step();
+        assert!(h.state().confirm_delete.is_none(), "Delete 直接進資源回收筒，不確認");
         assert!(!dir.join("外部新增.jpg").exists());
         h.press_key_modifiers(egui::Modifiers::CTRL, Key::Z);
         h.step();
         assert!(dir.join("外部新增.jpg").exists(), "{}", h.state().status);
+
+        // ── 刪資料夾進資源回收筒，Ctrl+Z 連內容一起還原 ──
+        std::fs::create_dir(dir.join("待刪資料夾")).unwrap();
+        std::fs::write(dir.join("待刪資料夾").join("x.txt"), b"x").unwrap();
+        wait(&mut h, "看到新資料夾", |app| app.subdirs.iter().any(|d| d.ends_with("待刪資料夾")));
+        let folder = h.state().subdirs.iter().position(|d| d.ends_with("待刪資料夾")).unwrap();
+        let pos = cell_center(h.state(), folder);
+        click(&mut h, pos);
+        h.press_key(Key::Delete);
+        h.step();
+        assert!(!dir.join("待刪資料夾").exists(), "{}", h.state().status);
+        h.press_key_modifiers(egui::Modifiers::CTRL, Key::Z);
+        h.step();
+        assert!(dir.join("待刪資料夾").join("x.txt").exists(), "{}", h.state().status);
+
+        // ── Shift+Delete 永久刪除：確認後刪掉，不留復原紀錄 ──
+        wait(&mut h, "資料夾回來", |app| app.subdirs.iter().any(|d| d.ends_with("待刪資料夾")));
+        let undo_before = h.state().undo.len();
+        let folder = h.state().subdirs.iter().position(|d| d.ends_with("待刪資料夾")).unwrap();
+        let pos = cell_center(h.state(), folder);
+        click(&mut h, pos);
+        h.press_key_modifiers(egui::Modifiers::SHIFT, Key::Delete);
+        h.step();
+        assert!(h.state().confirm_delete.is_some(), "Shift+Delete 要確認");
+        h.press_key(Key::Enter);
+        h.step();
+        assert!(!dir.join("待刪資料夾").exists(), "{}", h.state().status);
+        assert_eq!(h.state().undo.len(), undo_before, "永久刪除不能復原，不留紀錄");
 
         // ── 找重複照片 ──
         h.state_mut().open_dupes();
