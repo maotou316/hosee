@@ -316,7 +316,7 @@ fn collect_frames(frames: image::Frames<'_>) -> Result<Vec<Frame>> {
     for frame in frames {
         let frame = frame?;
         let (numer, denom) = frame.delay().numer_denom_ms();
-        let ms = if denom == 0 { 0 } else { numer / denom };
+        let ms = numer.checked_div(denom).unwrap_or(0);
         // 瀏覽器的慣例：太短（0 或 10ms）的延遲當成 100ms，不然會快得不像話
         let delay_ms = if ms < 20 { 100 } else { ms };
         let image = frame.into_buffer();

@@ -50,6 +50,9 @@ impl Tier {
 
 pub const THUMB_QUALITY: u8 = 80;
 
+/// 動畫的每一格與顯示毫秒數；一般影像只有一格。
+pub type Frames = Vec<(ColorImage, u32)>;
+
 pub enum Loaded {
     Thumb {
         path: PathBuf,
@@ -63,7 +66,7 @@ pub enum Loaded {
     Full {
         path: PathBuf,
         /// 每一格與它的顯示毫秒數；一般影像只有一格
-        image: Result<Vec<(ColorImage, u32)>, String>,
+        image: Result<Frames, String>,
         orig: (u32, u32),
     },
 }
@@ -180,7 +183,7 @@ fn fit_texture(img: DynamicImage, max_side: u32) -> DynamicImage {
 }
 
 /// 解全圖（動畫解出每一格）；超過顯示卡貼圖上限就先縮小，避免上傳失敗。
-fn load_full(path: &Path, max_side: u32) -> Result<(Vec<(ColorImage, u32)>, (u32, u32))> {
+fn load_full(path: &Path, max_side: u32) -> Result<(Frames, (u32, u32))> {
     if let Some(frames) = decode::decode_animation(path)? {
         let orig = (frames[0].image.width(), frames[0].image.height());
         let frames = frames

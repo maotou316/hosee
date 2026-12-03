@@ -33,6 +33,7 @@ hosee — 看圖軟體
   hosee                     開啟管理模式（上次的資料夾）
   hosee <資料夾>            以管理模式開啟該資料夾
   hosee <影像檔>            快速檢視：直接全視窗顯示該檔，可前後翻同資料夾的圖
+  hosee <壓縮檔.zip|.cbz>   瀏覽壓縮檔裡的圖
   hosee --scan <資料夾> [-r]  不開視窗，預先建立縮圖快取（-r 含子資料夾）
   hosee --info <影像檔>     顯示尺寸與 EXIF
   hosee --stats             顯示目錄資料庫統計

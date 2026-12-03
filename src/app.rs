@@ -159,6 +159,8 @@ struct RenameDialog {
     start: u32,
     digits: usize,
     focus: bool,
+    /// 每個檔案的拍攝時間（沒有 EXIF 用修改時間），開對話框時讀一次
+    times: Vec<chrono::NaiveDateTime>,
 }
 
 /// 重複照片視窗。
@@ -1484,7 +1486,22 @@ impl App {
             [one] => fileops::file_name(one),
             _ => self.catalog.get_config("rename_template").unwrap_or_else(|| "{name}_{n}".to_owned()),
         };
-        self.rename = Some(RenameDialog { paths, text, start: 1, digits: 3, focus: true });
+        let times = if paths.len() > 1 {
+            paths
+                .iter()
+                .map(|path| {
+                    let entry = self.all_files.iter().find(|f| &f.path == path);
+                    let secs = entry
+                        .and_then(|f| f.taken)
+                        .or_else(|| meta::taken_time(path).map(loader::naive_secs))
+                        .unwrap_or_else(|| entry.map_or(0, |f| loader::local_secs(f.mtime)));
+                    chrono::DateTime::from_timestamp(secs, 0).map(|t| t.naive_utc()).unwrap_or_default()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.rename = Some(RenameDialog { paths, text, start: 1, digits: 3, focus: true, times });
     }
 
     /// 依改名對話框的內容算出計畫（單一檔案就是直接改成輸入的檔名）。
@@ -1499,21 +1516,8 @@ impl App {
             anyhow::ensure!(!dest.exists() || fileops::same_path(&dest, one), "「{name}」已經存在");
             return Ok(vec![(one.clone(), dest)]);
         }
-        let inputs: Vec<fileops::RenameInput> = dialog
-            .paths
-            .iter()
-            .map(|path| {
-                let entry = self.all_files.iter().find(|f| &f.path == path);
-                let secs = entry.map_or(0, |f| f.taken.unwrap_or_else(|| loader::local_secs(f.mtime)));
-                let secs = if entry.is_some_and(|f| f.taken.is_some()) {
-                    secs
-                } else {
-                    meta::taken_time(path).map(loader::naive_secs).unwrap_or(secs)
-                };
-                let time = chrono::DateTime::from_timestamp(secs, 0).map(|t| t.naive_utc()).unwrap_or_default();
-                fileops::RenameInput { path: path.clone(), time }
-            })
-            .collect();
+        let inputs: Vec<fileops::RenameInput> =
+            dialog.paths.iter().zip(&dialog.times).map(|(path, time)| fileops::RenameInput { path: path.clone(), time: *time }).collect();
         fileops::plan_rename(&inputs, &dialog.text, dialog.start, dialog.digits)
     }
 
@@ -1963,7 +1967,7 @@ impl App {
                 self.tree_children.clear();
                 self.load_dir(&dir);
             }
-            ui.menu_button("檔案 ▾", |ui| self.file_menu(ui));
+            ui.menu_button("檔案 ⏷", |ui| self.file_menu(ui));
 
             let width = (ui.available_width() - 640.0).max(160.0);
             let edit = ui.add(egui::TextEdit::singleline(&mut self.path_edit).desired_width(width));
@@ -2482,7 +2486,11 @@ impl App {
                         ui.separator();
                         ui.label(&self.status);
                     }
+                    // 有訊息時把操作提示讓出來，免得兩段字疊在一起
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !self.status.is_empty() {
+                            return;
+                        }
                         ui.weak("拖曳 框選　Ctrl+R 裁切　R／L 旋轉　Ctrl+S 存回　右鍵拖曳 平移　滾輪 換圖　Ctrl+滾輪 縮放　0 適合視窗　1 原寸　F 全螢幕");
                     });
                 });
@@ -2997,12 +3005,13 @@ impl eframe::App for App {
             Mode::Manage => self.ui_manage(ctx),
             Mode::View => self.ui_view(ctx),
         }
+        // 重複照片視窗要排在刪除確認框前面：確認框按 Esc 時，視窗還看得到確認框開著，不會跟著關掉
+        self.ui_dupes(ctx);
         if confirming {
             self.ui_confirm_delete(ctx);
         }
         self.ui_transfer(ctx);
         self.ui_rename(ctx);
-        self.ui_dupes(ctx);
         self.finish_drag(ctx);
 
         let title = match self.mode {
@@ -3142,5 +3151,315 @@ mod tests {
         assert_eq!(format_size(512), "512 B");
         assert_eq!(format_size(1536), "1.5 KB");
         assert_eq!(format_size(5 * 1024 * 1024), "5.0 MB");
+    }
+}
+
+/// 介面測試：用 egui_kittest 在背景跑整個 App，以虛擬的滑鼠、鍵盤操作。
+/// 設定 `HOSEE_GUI_SHOTS=<資料夾>` 會把每個步驟的畫面存成 PNG，方便人工檢查。
+#[cfg(test)]
+mod gui_tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+    use egui_kittest::Harness;
+
+    fn sample_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hosee-gui-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("子資料夾")).unwrap();
+        // 三張不同拍攝日期的 JPEG（帶 EXIF），其中第三張是第一張的縮小版
+        let make = |name: &str, seed: u32, taken: &str, scale: u32| {
+            let (w, h) = (480 / scale, 320 / scale);
+            let img = image::RgbImage::from_fn(w, h, |x, y| {
+                let (x, y) = (x * scale, y * scale);
+                image::Rgb([((x * (2 + seed)) % 256) as u8, ((y * (3 + seed * 7)) % 256) as u8, ((x + y) % 256) as u8])
+            });
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&img).unwrap();
+            let tiff = exif_with_date(taken);
+            std::fs::write(dir.join(name), crate::exifedit::jpeg_set_exif(&jpeg, &tiff).unwrap()).unwrap();
+        };
+        make("a.jpg", 1, "2024:05:01 10:00:00", 1);
+        make("b.jpg", 5, "2024:05:03 09:00:00", 1);
+        make("a_small.jpg", 1, "2024:05:01 10:00:05", 2);
+        // 動畫
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(std::fs::File::create(dir.join("anim.gif")).unwrap());
+            for i in 0..4u8 {
+                let frame = image::RgbaImage::from_pixel(64, 48, image::Rgba([i * 60, 120, 200, 255]));
+                enc.encode_frame(image::Frame::from_parts(frame, 0, 0, image::Delay::from_numer_denom_ms(100, 1))).unwrap();
+            }
+        }
+        // 壓縮檔
+        {
+            use std::io::Write;
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(dir.join("book.cbz")).unwrap());
+            for n in 1..=2 {
+                let mut png = Vec::new();
+                image::RgbImage::from_pixel(100, 140, image::Rgb([n * 90, 40, 40])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+                zip.start_file(format!("{n}.png"), zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(&png).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        dir
+    }
+
+    /// 只有拍攝時間（DateTimeOriginal 放在 Exif IFD）的 EXIF。
+    fn exif_with_date(taken: &str) -> Vec<u8> {
+        let mut t = b"II*\0".to_vec();
+        t.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0：一個項目，ExifIFDPointer → 26
+        t.extend_from_slice(&1u16.to_le_bytes());
+        t.extend_from_slice(&0x8769u16.to_le_bytes());
+        t.extend_from_slice(&4u16.to_le_bytes());
+        t.extend_from_slice(&1u32.to_le_bytes());
+        t.extend_from_slice(&26u32.to_le_bytes());
+        t.extend_from_slice(&0u32.to_le_bytes());
+        // Exif IFD：DateTimeOriginal ASCII 20 個字，資料在 44
+        t.extend_from_slice(&1u16.to_le_bytes());
+        t.extend_from_slice(&0x9003u16.to_le_bytes());
+        t.extend_from_slice(&2u16.to_le_bytes());
+        t.extend_from_slice(&20u32.to_le_bytes());
+        t.extend_from_slice(&44u32.to_le_bytes());
+        t.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(t.len(), 44);
+        t.extend_from_slice(taken.as_bytes());
+        t.push(0);
+        t
+    }
+
+    fn harness(dir: &Path, tag: &str) -> Harness<'static, App> {
+        let db = std::env::temp_dir().join(format!("hosee-gui-db-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&db);
+        let catalog = Arc::new(Catalog::open(&db.join("catalog.db")).unwrap());
+        let start = dir.to_path_buf();
+        Harness::builder().with_size(vec2(1360.0, 860.0)).build_eframe(move |cc| App::new(cc, catalog, Some(start)))
+    }
+
+    fn wait(h: &mut Harness<'_, App>, what: &str, cond: impl Fn(&App) -> bool) {
+        for _ in 0..600 {
+            h.step();
+            if cond(h.state()) {
+                h.step();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("等不到：{what}");
+    }
+
+    fn shot(h: &mut Harness<'_, App>, name: &str) {
+        let Some(dir) = std::env::var_os("HOSEE_GUI_SHOTS") else { return };
+        h.step();
+        let img = h.render().expect("畫面輸出失敗");
+        std::fs::create_dir_all(&dir).unwrap();
+        img.save(PathBuf::from(dir).join(format!("{name}.png"))).unwrap();
+    }
+
+    fn thumbs_ready(app: &App) -> bool {
+        app.files.iter().all(|f| app.thumbs.get(&f.path).is_some_and(|s| s.tex.is_some() || s.failed))
+    }
+
+    fn index_of(app: &App, name: &str) -> usize {
+        app.subdirs.len() + app.files.iter().position(|f| f.name == name).unwrap_or_else(|| panic!("找不到 {name}"))
+    }
+
+    /// 格子中心的畫面座標。
+    fn cell_center(app: &App, index: usize) -> Pos2 {
+        let r = app.layout.cell_rect(index).unwrap();
+        app.grid_rect.min + r.center().to_vec2() - vec2(0.0, app.grid_offset)
+    }
+
+    fn pointer(h: &mut Harness<'_, App>, events: Vec<egui::Event>) {
+        for e in events {
+            h.input_mut().events.push(e);
+            h.step();
+        }
+    }
+
+    fn button(pos: Pos2, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers }
+    }
+
+    fn click(h: &mut Harness<'_, App>, pos: Pos2) {
+        pointer(h, vec![egui::Event::PointerMoved(pos), button(pos, true, Default::default()), button(pos, false, Default::default())]);
+    }
+
+    #[test]
+    fn 介面操作整套流程() {
+        let dir = sample_dir("flow");
+        let mut h = harness(&dir, "flow");
+        wait(&mut h, "縮圖", thumbs_ready);
+        assert_eq!(h.state().subdirs.len(), 2, "子資料夾和壓縮檔都算資料夾格");
+        assert_eq!(h.state().files.len(), 4);
+        shot(&mut h, "01_管理模式");
+
+        // ── 依拍攝日期分組 ──
+        h.state_mut().sort = SortKey::Taken;
+        h.state_mut().group_by_date = true;
+        h.state_mut().resort();
+        h.step();
+        let names: Vec<&str> = h.state().files.iter().map(|f| f.name.as_str()).collect();
+        // 沒有 EXIF 的 GIF 用修改時間（今天），排在最後
+        assert_eq!(names, ["a.jpg", "a_small.jpg", "b.jpg", "anim.gif"]);
+        let headers = h.state().layout.rows.iter().filter(|r| matches!(r.kind, RowKind::Header(_))).count();
+        assert_eq!(headers, 3);
+        shot(&mut h, "02_依日期分組");
+
+        // ── 點選、F2 改名、Ctrl+Z 復原 ──
+        let a = index_of(h.state(), "a.jpg");
+        let pos = cell_center(h.state(), a);
+        click(&mut h, pos);
+        assert_eq!(h.state().sel, Some(a));
+        h.press_key(Key::F2);
+        h.step();
+        assert!(h.state().rename.is_some());
+        shot(&mut h, "03_改名對話框");
+        // 一打開就選取主檔名，直接打字取代
+        h.input_mut().events.push(egui::Event::Text("改過".to_owned()));
+        h.step();
+        assert_eq!(h.state().rename.as_ref().unwrap().text, "改過.jpg");
+        h.press_key(Key::Enter);
+        h.step();
+        assert!(h.state().rename.is_none());
+        assert!(dir.join("改過.jpg").exists() && !dir.join("a.jpg").exists());
+        assert_eq!(h.state().selected_file().map(|f| f.name.as_str()), Some("改過.jpg"), "選取跟著新檔名");
+        h.press_key_modifiers(egui::Modifiers::CTRL, Key::Z);
+        h.step();
+        assert!(dir.join("a.jpg").exists() && !dir.join("改過.jpg").exists(), "{}", h.state().status);
+
+        // ── 多選後批次改名 ──
+        h.press_key_modifiers(egui::Modifiers::COMMAND, Key::A);
+        h.step();
+        h.press_key(Key::F2);
+        h.step();
+        h.state_mut().rename.as_mut().unwrap().text = "旅行_{n}".to_owned();
+        h.step();
+        shot(&mut h, "04_批次改名");
+        h.press_key(Key::Escape);
+        h.step();
+        assert!(h.state().rename.is_none(), "Esc 取消");
+        assert!(dir.join("a.jpg").exists());
+
+        // ── 拖曳選取的檔案到「子資料夾」格：移動；Ctrl+Z 搬回來 ──
+        let b = index_of(h.state(), "b.jpg");
+        let pos = cell_center(h.state(), b);
+        click(&mut h, pos);
+        let folder = h.state().subdirs.iter().position(|d| d.ends_with("子資料夾")).unwrap();
+        let target = cell_center(h.state(), folder);
+        let none = egui::Modifiers::default();
+        let mut events = vec![egui::Event::PointerMoved(pos), button(pos, true, none)];
+        for i in 1..=12 {
+            events.push(egui::Event::PointerMoved(pos + (target - pos) * (i as f32 / 12.0)));
+        }
+        pointer(&mut h, events);
+        assert!(h.state().drag_files.is_some(), "從選取的檔案開始拖是搬檔案，不是框選");
+        assert_eq!(h.state().drop_target.as_deref(), Some(dir.join("子資料夾").as_path()));
+        shot(&mut h, "05_拖到資料夾");
+        pointer(&mut h, vec![button(target, false, none)]);
+        assert!(dir.join("子資料夾").join("b.jpg").exists() && !dir.join("b.jpg").exists(), "{}", h.state().status);
+        assert!(!h.state().files.iter().any(|f| f.name == "b.jpg"));
+        h.press_key_modifiers(egui::Modifiers::CTRL, Key::Z);
+        h.step();
+        assert!(dir.join("b.jpg").exists(), "{}", h.state().status);
+
+        // ── 外部新增檔案：自動重新整理 ──
+        std::fs::copy(dir.join("a.jpg"), dir.join("外部新增.jpg")).unwrap();
+        wait(&mut h, "自動重新整理", |app| app.files.iter().any(|f| f.name == "外部新增.jpg"));
+        // 沒變的檔案縮圖要留著，不能整片重新載入
+        let missing: Vec<&str> = h.state().files.iter().filter(|f| f.name != "外部新增.jpg" && h.state().thumbs.get(&f.path).is_none_or(|s| s.tex.is_none())).map(|f| f.name.as_str()).collect();
+        assert!(missing.is_empty(), "自動更新後縮圖不見了：{missing:?}");
+
+        // ── Alt+C 複製到資料夾 ──
+        let a = index_of(h.state(), "a.jpg");
+        let pos = cell_center(h.state(), a);
+        click(&mut h, pos);
+        h.press_key_modifiers(egui::Modifiers::ALT, Key::C);
+        h.step();
+        assert!(h.state().transfer.is_some());
+        h.state_mut().transfer.as_mut().unwrap().2 = dir.join("子資料夾").to_string_lossy().into_owned();
+        h.step();
+        shot(&mut h, "06_複製到資料夾");
+        h.get_by_label("複製").click();
+        h.step();
+        h.step();
+        assert!(h.state().transfer.is_none());
+        assert!(dir.join("子資料夾").join("a.jpg").exists() && dir.join("a.jpg").exists());
+        assert_eq!(h.state().recent_dests.first().map(PathBuf::as_path), Some(dir.join("子資料夾").as_path()));
+
+        // ── 檢視模式：動畫、旋轉存回 ──
+        let gif = index_of(h.state(), "anim.gif");
+        let ctx = h.ctx.clone();
+        h.state_mut().show_image(&ctx, gif - 2);
+        wait(&mut h, "動畫解碼", |app| matches!(app.fulls.get(&app.files[app.view_idx].path), Some(FullSlot::Ready { frames, .. }) if frames.len() == 4));
+        shot(&mut h, "07_動畫");
+        let a = index_of(h.state(), "a.jpg") - 2;
+        h.state_mut().show_image(&ctx, a);
+        wait(&mut h, "全圖", |app| matches!(app.fulls.get(&app.files[app.view_idx].path), Some(FullSlot::Ready { .. })));
+        h.press_key(Key::R);
+        h.step();
+        shot(&mut h, "08_旋轉後");
+        h.press_key_modifiers(egui::Modifiers::CTRL, Key::S);
+        h.step();
+        assert_eq!(h.state().rotation, 0, "{}", h.state().status);
+        let bytes = std::fs::read(dir.join("a.jpg")).unwrap();
+        assert_eq!(crate::exifedit::jpeg_exif(&bytes).and_then(crate::exifedit::orientation), Some(6));
+        wait(&mut h, "重新解碼", |app| matches!(app.fulls.get(&app.files[app.view_idx].path), Some(FullSlot::Ready { orig: (320, 480), .. })));
+        shot(&mut h, "09_存回之後");
+        h.press_key_modifiers(egui::Modifiers::CTRL, Key::Z);
+        h.step();
+        let bytes = std::fs::read(dir.join("a.jpg")).unwrap();
+        assert_eq!(crate::exifedit::jpeg_exif(&bytes).and_then(crate::exifedit::orientation), None, "復原成原檔");
+        h.press_key(Key::Escape);
+        h.step();
+
+        // ── Delete 後 Ctrl+Z 從資源回收筒還原 ──
+        let extra = index_of(h.state(), "外部新增.jpg");
+        let pos = cell_center(h.state(), extra);
+        click(&mut h, pos);
+        h.press_key(Key::Delete);
+        h.step();
+        assert!(h.state().confirm_delete.is_some());
+        h.press_key(Key::Enter);
+        h.step();
+        assert!(!dir.join("外部新增.jpg").exists());
+        h.press_key_modifiers(egui::Modifiers::CTRL, Key::Z);
+        h.step();
+        assert!(dir.join("外部新增.jpg").exists(), "{}", h.state().status);
+
+        // ── 找重複照片 ──
+        h.state_mut().open_dupes();
+        wait(&mut h, "比對完成", |app| app.dupes.as_ref().is_some_and(|d| d.scan.is_none()));
+        let groups = h.state().dupes.as_ref().unwrap().groups.clone();
+        let names: Vec<Vec<String>> = groups
+            .iter()
+            .map(|g| g.iter().map(|&i| fileops::file_name(&h.state().dupes.as_ref().unwrap().hashes[i].0)).collect())
+            .collect();
+        assert!(names.iter().any(|g| g.contains(&"a_small.jpg".to_owned()) && g.contains(&"外部新增.jpg".to_owned())), "{names:?}");
+        assert!(!names.iter().flatten().any(|n| n == "b.jpg"), "{names:?}");
+        for _ in 0..10 {
+            h.step();
+        }
+        shot(&mut h, "10_重複照片");
+        h.press_key(Key::Escape);
+        h.step();
+        assert!(h.state().dupes.is_none());
+
+        // ── 進入壓縮檔 ──
+        let book = h.state().subdirs.iter().position(|d| d.ends_with("book.cbz")).unwrap();
+        let ctx = h.ctx.clone();
+        h.state_mut().activate(&ctx, book);
+        wait(&mut h, "壓縮檔縮圖", |app| app.files.len() == 2 && thumbs_ready(app));
+        assert!(h.state().in_archive());
+        shot(&mut h, "11_壓縮檔內");
+        h.press_key(Key::F2);
+        h.step();
+        assert!(h.state().rename.is_none(), "壓縮檔內不能改名");
+        h.press_key(Key::Backspace);
+        h.step();
+        assert_eq!(h.state().dir, dir);
+
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

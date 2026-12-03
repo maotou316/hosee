@@ -58,12 +58,15 @@ pub fn group(hashes: &[u64], max_distance: u32) -> Vec<Vec<usize>> {
     groups.into_values().filter(|g| g.len() > 1).collect()
 }
 
+/// （檔案, 雜湊）清單。
+pub type Hashes = Vec<(PathBuf, u64)>;
+
 /// 背景計算一批檔案的雜湊。
 pub struct Scan {
     pub total: usize,
     pub done: Arc<AtomicUsize>,
     cancel: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<Vec<(PathBuf, u64)>>>>,
+    result: Arc<Mutex<Option<Hashes>>>,
 }
 
 impl Scan {
@@ -102,7 +105,7 @@ impl Scan {
     }
 
     /// 算完了就取走結果（只會成功一次）。
-    pub fn take(&self) -> Option<Vec<(PathBuf, u64)>> {
+    pub fn take(&self) -> Option<Hashes> {
         self.result.lock().unwrap().take()
     }
 }
