@@ -125,6 +125,11 @@ fn main() -> Result<()> {
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([640.0, 400.0])
             .with_drag_and_drop(true),
+        #[cfg(windows)]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            builder.with_msg_hook(clipboard::msg_hook);
+        })),
         ..Default::default()
     };
     eframe::run_native(

@@ -71,7 +71,7 @@ target\release\hosee.exe --stats            # 目錄資料庫統計
 | Ctrl+R | 把框選範圍裁切並另存新檔 |
 | 右鍵或中鍵拖曳 | 平移 |
 | R／L | 順時針／逆時針旋轉 |
-| Ctrl+S | 把旋轉存回檔案：JPEG 只改 EXIF 方向欄位，畫質完全不變；PNG、BMP、TIFF、WebP 等重新存檔（無失真） |
+| Ctrl+S | 把旋轉存回檔案：JPEG 只改 EXIF 方向欄位，畫質完全不變；HEIC、AVIF 等交給 Windows 改方向欄位，也不重新編碼；PNG、BMP、TIFF、WebP 等重新存檔（無失真） |
 | Ctrl+C | 複製影像（照畫面上的方向） |
 | F、F11 | 全螢幕 |
 | I | 資訊面板 |

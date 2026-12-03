@@ -91,6 +91,31 @@ pub fn decode(path: &Path, bytes: Option<&[u8]>, max_side: Option<u32>) -> Resul
     }
 }
 
+/// System.Photo.Orientation 的屬性鍵。
+const PKEY_PHOTO_ORIENTATION: windows::Win32::Foundation::PROPERTYKEY = windows::Win32::Foundation::PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0x14b81da1_0135_4d31_96d9_6cbfc9671a99),
+    pid: 274,
+};
+
+/// 透過 Windows 屬性系統讀寫方向欄位（HEIC 等格式由系統的屬性處理常式負責寫回，不重新編碼）。
+/// `compose` 拿目前的方向（1～8）算出新的方向。
+pub fn rewrite_orientation(path: &Path, compose: impl FnOnce(u8) -> u8) -> Result<()> {
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreFromParsingName, GPS_READWRITE};
+    COM.with(|_| {});
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreFromParsingName(&HSTRING::from(path.as_os_str()), None, GPS_READWRITE)
+            .context("系統不支援改寫這個格式的方向")?;
+        let mut current = store.GetValue(&PKEY_PHOTO_ORIENTATION).ok().and_then(|v| PropVariantToUInt16(&v).ok()).unwrap_or(1) as u8;
+        if !(1..=8).contains(&current) {
+            current = 1;
+        }
+        let value = PROPVARIANT::from(compose(current) as u16);
+        store.SetValue(&PKEY_PHOTO_ORIENTATION, &value).context("系統不支援改寫這個格式的方向")?;
+        store.Commit().context("寫回方向失敗")?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     /// 手動測試：`HOSEE_WIC_SAMPLE=<檔案> cargo test wic -- --ignored --nocapture`
@@ -102,5 +127,29 @@ mod tests {
             Ok((img, orig)) => println!("OK {}x{} orig {:?}", img.width(), img.height(), orig),
             Err(e) => println!("ERR {e:#}"),
         }
+    }
+
+    /// 手動：`HOSEE_WIC_SAMPLE=<檔案> cargo test wic::tests::手動旋轉 -- --ignored --nocapture`（在複本上操作）
+    #[test]
+    #[ignore]
+    fn 手動旋轉存回() {
+        let src = std::path::PathBuf::from(std::env::var("HOSEE_WIC_SAMPLE").unwrap());
+        let copy = std::env::temp_dir().join(format!("hosee-rot-{}.{}", std::process::id(), src.extension().unwrap().to_string_lossy()));
+        std::fs::copy(&src, &copy).unwrap();
+        let (before, _) = super::decode(&copy, None, Some(256)).unwrap();
+        println!("before {}x{}", before.width(), before.height());
+        for turn in 1..=4 {
+            let r = crate::decode::rotate_file(&copy, 1);
+            let (after, orig) = super::decode(&copy, None, Some(256)).unwrap();
+            let expect = (0..turn).fold(before.clone(), |img, _| img.rotate90());
+            let diff: u64 = if expect.width() == after.width() && expect.height() == after.height() {
+                expect.to_rgb8().pixels().zip(after.to_rgb8().pixels()).map(|(a, b)| (a[0] as i64 - b[0] as i64).unsigned_abs()).sum::<u64>() / (after.width() * after.height()) as u64
+            } else {
+                u64::MAX
+            };
+            let same = before.to_rgb8() == after.to_rgb8();
+            println!("turn {turn}: {:?} -> {}x{} orig {:?} 平均差 {diff} 跟原圖一樣 {same}", r.err(), after.width(), after.height(), orig);
+        }
+        let _ = std::fs::remove_file(&copy);
     }
 }

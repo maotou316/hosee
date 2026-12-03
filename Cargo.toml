@@ -18,6 +18,7 @@ jpeg-decoder = "0.3"
 rfd = "0.18.0"
 jxl-oxide = { version = "0.12.6", features = ["image"] }
 notify = "9.0.0"
+winit = "0.30"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 # 影像解碼在未最佳化時慢到無法使用，所以連 dev 也把相依套件開到 O3

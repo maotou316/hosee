@@ -1762,6 +1762,7 @@ dependencies = [
  "rusqlite",
  "trash",
  "windows 0.101.0",
+ "winit",
  "zip",
 ]
 

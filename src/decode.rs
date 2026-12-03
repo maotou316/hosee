@@ -437,6 +437,11 @@ pub fn crop_to_file(src: &Path, quarter_turns: u8, x: u32, y: u32, w: u32, h: u3
 /// 能寫回的格式（小寫副檔名）；其他格式另存時改存 PNG。
 const WRITABLE: &[&str] = &["jpg", "jpeg", "png", "bmp", "tif", "tiff", "webp", "qoi", "tga"];
 
+/// 這個格式能不能自己重新編碼存回（不能的話旋轉存回要交給系統改方向欄位）。
+pub fn can_reencode(path: &Path) -> bool {
+    WRITABLE.contains(&ext_of(path).as_str())
+}
+
 fn writable_ext(path: &Path) -> &'static str {
     let ext = ext_of(path);
     WRITABLE.iter().copied().find(|w| *w == ext).unwrap_or("png")
@@ -483,6 +488,12 @@ pub fn rotate_file(path: &Path, quarter_turns: u8) -> Result<()> {
         let current = exifedit::orientation(&tiff).unwrap_or(1);
         let tiff = exifedit::set_orientation(&tiff, exifedit::compose_orientation(current, turns))?;
         crate::fileops::write_replace(path, &exifedit::jpeg_set_exif(&bytes, &tiff)?)?;
+        return Ok(());
+    }
+    // HEIC、AVIF、RAW 等不能自己編碼的格式：交給 Windows 屬性系統改方向欄位（不重新編碼）
+    #[cfg(windows)]
+    if !WRITABLE.contains(&ext.as_str()) {
+        crate::wic::rewrite_orientation(path, |current| exifedit::compose_orientation(current, turns))?;
         return Ok(());
     }
     anyhow::ensure!(WRITABLE.contains(&ext.as_str()), "{} 格式不能存回，請用裁切另存新檔", ext.to_uppercase());

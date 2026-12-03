@@ -423,7 +423,8 @@ pub struct App {
     watch_rx: Option<Receiver<()>>,
     watch_dirty: Option<Instant>,
     /// 上一格 V 鍵是不是按著（偵測 Ctrl+V 剛按下的那一格）
-    paste_down: bool,
+    /// 這一格有沒有按 Ctrl+V（訊息攔截來的，每格開頭取一次）
+    paste_key: bool,
 }
 
 // ───────────────────────── 純函式 ─────────────────────────
@@ -697,20 +698,6 @@ fn tree_node(
     }
 }
 
-/// 按鍵現在是不是按著（用於 egui 收不到事件的 Ctrl+V）。
-#[cfg(windows)]
-fn key_down(vk: i32) -> bool {
-    extern "system" {
-        fn GetAsyncKeyState(key: i32) -> i16;
-    }
-    unsafe { GetAsyncKeyState(vk) as u16 & 0x8000 != 0 }
-}
-
-#[cfg(not(windows))]
-fn key_down(_: i32) -> bool {
-    false
-}
-
 // ───────────────────────── App ─────────────────────────
 
 impl App {
@@ -780,7 +767,7 @@ impl App {
             watcher: None,
             watch_rx: None,
             watch_dirty: None,
-            paste_down: false,
+            paste_key: false,
         };
         app.sort = SortKey::ALL.into_iter().find(|k| app.catalog.get_config("sort").as_deref() == Some(k.config())).unwrap_or(SortKey::Name);
         app.sort_desc = app.catalog.get_config("sort_desc").as_deref() == Some("1");
@@ -1221,8 +1208,8 @@ impl App {
                 self.refresh_dir(ctx);
                 self.fulls.remove(&file.path);
                 self.refresh_read_ahead(ctx);
-                let how = if matches!(extension_lower(&file.path).as_str(), "jpg" | "jpeg" | "jpe" | "jfif") {
-                    "（只改 EXIF 方向，畫質不變）"
+                let how = if !decode::can_reencode(&file.path) || matches!(extension_lower(&file.path).as_str(), "jpg" | "jpeg" | "jpe" | "jfif") {
+                    "（只改方向欄位，畫質不變）"
                 } else {
                     ""
                 };
@@ -1738,10 +1725,12 @@ impl App {
     fn keys_common(&mut self, ctx: &egui::Context) -> bool {
         let pressed = |key: Key| ctx.input(|i| i.key_pressed(key));
         let (ctrl, alt) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.alt));
-        // Ctrl+V：剪貼簿不是文字時 egui 不會送任何事件，只好直接看按鍵狀態
-        let v_down = ctx.input(|i| i.modifiers.ctrl && i.focused) && key_down(0x56);
-        let paste = (v_down && !self.paste_down) || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
-        self.paste_down = v_down;
+        // Ctrl+V：剪貼簿不是文字時 egui 不會送任何事件，Windows 上改用訊息攔截（main.rs）立的旗標
+        let paste = if cfg!(windows) {
+            self.paste_key
+        } else {
+            ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))))
+        };
 
         if ctrl && pressed(Key::Z) {
             self.undo_last(ctx);
@@ -2983,6 +2972,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_no += 1;
+        self.paste_key = crate::clipboard::take_paste_key();
         self.drain_loader(ctx);
         self.poll_watcher(ctx);
         self.drop_target = None;
@@ -3461,5 +3451,46 @@ mod gui_tests {
 
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 手動（會蓋掉剪貼簿）：`cargo test gui_tests::手動 -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn 手動_ctrl_c_複製檔案() {
+        let dir = sample_dir("clip");
+        let mut h = harness(&dir, "clip");
+        wait(&mut h, "縮圖", thumbs_ready);
+        let a = index_of(h.state(), "a.jpg");
+        let pos = cell_center(h.state(), a);
+        click(&mut h, pos);
+        h.input_mut().modifiers = egui::Modifiers::CTRL;
+        h.input_mut().events.push(egui::Event::Copy);
+        h.step();
+        println!("status: {}", h.state().status);
+        match crate::clipboard::get() {
+            Ok(crate::clipboard::Content::Files(f)) => println!("clipboard files {f:?}"),
+            Ok(_) => println!("clipboard: other"),
+            Err(e) => println!("err {e:#}"),
+        }
+        // Ctrl+V 貼上檔案：複製出一份 a (2).jpg
+        crate::clipboard::request_paste();
+        h.step();
+        h.step();
+        println!("paste files: {} / exists {}", h.state().status, dir.join("a (2).jpg").exists());
+        // 檢視模式 Ctrl+C 複製影像，再回管理模式 Ctrl+V 存成 PNG
+        let idx = index_of(h.state(), "b.jpg") - h.state().subdirs.len();
+        let ctx = h.ctx.clone();
+        h.state_mut().show_image(&ctx, idx);
+        h.step();
+        h.input_mut().events.push(egui::Event::Copy);
+        h.step();
+        println!("copy image: {}", h.state().status);
+        h.press_key(Key::Escape);
+        h.step();
+        crate::clipboard::request_paste();
+        h.step();
+        h.step();
+        let pasted: Vec<String> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("貼上_")).collect();
+        println!("paste image: {} / {pasted:?}", h.state().status);
     }
 }
