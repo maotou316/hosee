@@ -108,6 +108,10 @@ pub struct App {
     empty_dirs: HashSet<PathBuf>,
     all_files: Vec<FileEntry>,
     files: Vec<FileEntry>,
+    /// 不是影像的檔案（影片、文件等）：數量與總大小。不顯示在縮圖格，但要讓人知道資料夾不是空的
+    other_files: (usize, u64),
+    /// 隱藏的子資料夾數：不顯示，但資料夾不能因此被說成是空的
+    hidden_dirs: usize,
     /// 縮圖格的選取位置：前 `subdirs.len()` 格是子資料夾，其後是檔案
     sel: Option<usize>,
     /// 多選的格子索引；`sel` 是其中的焦點格（屬性面板、Shift 點選的起點）
@@ -486,6 +490,8 @@ impl App {
             path_edit: String::new(),
             subdirs: Vec::new(),
             empty_dirs: HashSet::new(),
+            other_files: (0, 0),
+            hidden_dirs: 0,
             all_files: Vec::new(),
             files: Vec::new(),
             sel: None,
@@ -539,6 +545,8 @@ impl App {
     fn load_dir(&mut self, dir: &Path) {
         let mut subdirs = Vec::new();
         let mut files = Vec::new();
+        let mut other_files = (0usize, 0u64);
+        let mut hidden_dirs = 0usize;
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) => {
@@ -552,13 +560,18 @@ impl App {
             let Ok(md) = entry.metadata() else { continue };
             let path = entry.path();
             if md.is_dir() {
-                if !is_hidden(&md) {
+                if is_hidden(&md) {
+                    hidden_dirs += 1;
+                } else {
                     subdirs.push(path);
                 }
             } else if decode::is_supported(&path) {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let rating = ratings.get(&name.to_lowercase()).copied().unwrap_or(0);
                 files.push(FileEntry { path, name, size: md.len(), mtime: mtime_secs(&md), rating });
+            } else {
+                other_files.0 += 1;
+                other_files.1 += md.len();
             }
         }
         subdirs.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
@@ -573,6 +586,8 @@ impl App {
         self.empty_dirs = subdirs.iter().filter(|d| is_empty_dir(d)).cloned().collect();
         self.subdirs = subdirs;
         self.all_files = files;
+        self.other_files = other_files;
+        self.hidden_dirs = hidden_dirs;
         self.files = sort_filter(&self.all_files, self.sort, self.sort_desc, self.min_rating);
         self.select_one(None);
         self.marquee = None;
@@ -1277,7 +1292,27 @@ impl App {
     fn ui_grid(&mut self, ui: &mut egui::Ui) {
         let total = self.subdirs.len() + self.files.len();
         if total == 0 {
-            ui.centered_and_justified(|ui| ui.label("這個資料夾沒有可顯示的影像"));
+            let (others, other_bytes) = self.other_files;
+            let filtered = self.all_files.len();
+            let hidden_dirs = self.hidden_dirs;
+            ui.centered_and_justified(|ui| {
+                if others == 0 && filtered == 0 && hidden_dirs == 0 {
+                    ui.label("這個資料夾是空的");
+                } else {
+                    // 有東西只是沒顯示：用醒目的顏色，免得誤以為是空資料夾而刪掉
+                    let mut lines = vec!["這個資料夾沒有可顯示的影像，但不是空的".to_owned()];
+                    if filtered > 0 {
+                        lines.push(format!("{filtered} 個影像被評等篩選隱藏"));
+                    }
+                    if others > 0 {
+                        lines.push(format!("另有 {others} 個其他檔案（共 {}），例如影片或文件", format_size(other_bytes)));
+                    }
+                    if hidden_dirs > 0 {
+                        lines.push(format!("另有 {hidden_dirs} 個隱藏資料夾"));
+                    }
+                    ui.colored_label(Color32::from_rgb(230, 170, 80), lines.join("\n"));
+                }
+            });
             return;
         }
 
@@ -1578,6 +1613,9 @@ impl App {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!("{} 個資料夾、{} 個影像", self.subdirs.len(), self.files.len()));
+                if self.other_files.0 > 0 {
+                    ui.label(format!("、{} 個其他檔案（{}）", self.other_files.0, format_size(self.other_files.1)));
+                }
                 if self.files.len() != self.all_files.len() {
                     ui.weak(format!("（已篩選，共 {}）", self.all_files.len()));
                 }
