@@ -110,6 +110,8 @@ pub struct App {
     files: Vec<FileEntry>,
     /// 不是影像的檔案（影片、文件等）：數量與總大小。不顯示在縮圖格，但要讓人知道資料夾不是空的
     other_files: (usize, u64),
+    /// 隱藏的子資料夾數：不顯示，但資料夾不能因此被說成是空的
+    hidden_dirs: usize,
     /// 縮圖格的選取位置：前 `subdirs.len()` 格是子資料夾，其後是檔案
     sel: Option<usize>,
     /// 多選的格子索引；`sel` 是其中的焦點格（屬性面板、Shift 點選的起點）
@@ -489,6 +491,7 @@ impl App {
             subdirs: Vec::new(),
             empty_dirs: HashSet::new(),
             other_files: (0, 0),
+            hidden_dirs: 0,
             all_files: Vec::new(),
             files: Vec::new(),
             sel: None,
@@ -543,6 +546,7 @@ impl App {
         let mut subdirs = Vec::new();
         let mut files = Vec::new();
         let mut other_files = (0usize, 0u64);
+        let mut hidden_dirs = 0usize;
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) => {
@@ -556,7 +560,9 @@ impl App {
             let Ok(md) = entry.metadata() else { continue };
             let path = entry.path();
             if md.is_dir() {
-                if !is_hidden(&md) {
+                if is_hidden(&md) {
+                    hidden_dirs += 1;
+                } else {
                     subdirs.push(path);
                 }
             } else if decode::is_supported(&path) {
@@ -581,6 +587,7 @@ impl App {
         self.subdirs = subdirs;
         self.all_files = files;
         self.other_files = other_files;
+        self.hidden_dirs = hidden_dirs;
         self.files = sort_filter(&self.all_files, self.sort, self.sort_desc, self.min_rating);
         self.select_one(None);
         self.marquee = None;
@@ -1287,8 +1294,9 @@ impl App {
         if total == 0 {
             let (others, other_bytes) = self.other_files;
             let filtered = self.all_files.len();
+            let hidden_dirs = self.hidden_dirs;
             ui.centered_and_justified(|ui| {
-                if others == 0 && filtered == 0 {
+                if others == 0 && filtered == 0 && hidden_dirs == 0 {
                     ui.label("這個資料夾是空的");
                 } else {
                     // 有東西只是沒顯示：用醒目的顏色，免得誤以為是空資料夾而刪掉
@@ -1298,6 +1306,9 @@ impl App {
                     }
                     if others > 0 {
                         lines.push(format!("另有 {others} 個其他檔案（共 {}），例如影片或文件", format_size(other_bytes)));
+                    }
+                    if hidden_dirs > 0 {
+                        lines.push(format!("另有 {hidden_dirs} 個隱藏資料夾"));
                     }
                     ui.colored_label(Color32::from_rgb(230, 170, 80), lines.join("\n"));
                 }
