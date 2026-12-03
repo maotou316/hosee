@@ -1672,7 +1672,13 @@ impl App {
                 self.confirm_delete = None;
                 match <[PathBuf; 1]>::try_from(paths) {
                     Ok([path]) => self.delete_confirmed(ctx, path),
-                    Err(paths) => self.delete_many(paths),
+                    Err(paths) => {
+                        // 多選刪除只屬於管理模式；確認框開著時若被拖放等操作帶進檢視模式，先退回來
+                        if self.mode == Mode::View {
+                            self.leave_view(ctx);
+                        }
+                        self.delete_many(paths);
+                    }
                 }
             }
             Some(false) => self.confirm_delete = None,
