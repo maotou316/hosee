@@ -540,7 +540,8 @@ impl App {
         self.thumbs.clear();
         self.loader.next_generation();
         // 畫面上的縮圖優先，其餘整個資料夾在背景慢慢建好
-        self.loader.set_background(self.files.iter().map(|f| f.path.clone()).collect());
+        // 不管評等篩選，全部都建，之後取消篩選才不必現解
+        self.loader.set_background(sort_filter(&self.all_files, self.sort, self.sort_desc, 0).into_iter().map(|f| f.path).collect());
         self.status.clear();
         self.catalog.set_config("last_dir", &self.path_edit);
     }
@@ -758,11 +759,33 @@ impl App {
         }
     }
 
-    /// 回傳是否刪除成功。
-    fn delete_confirmed(&mut self, ctx: &egui::Context, path: PathBuf) -> bool {
+    /// 管理模式的多選刪除：一次送進資源回收筒，清單也只整理一次。
+    fn delete_many(&mut self, paths: Vec<PathBuf>) {
+        if let Err(e) = trash::delete_all(&paths) {
+            // 可能只刪了一部分，重讀資料夾才知道還剩哪些
+            let dir = self.dir.clone();
+            self.load_dir(&dir);
+            self.status = format!("刪除失敗：{e}");
+            return;
+        }
+        let gone: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+        let first = self.files.iter().position(|f| gone.contains(&f.path)).unwrap_or(0);
+        self.all_files.retain(|f| !gone.contains(&f.path));
+        self.files.retain(|f| !gone.contains(&f.path));
+        for path in &paths {
+            let _ = self.catalog.remove(path);
+            self.thumbs.remove(path);
+            self.fulls.remove(path);
+        }
+        self.status = format!("已將 {} 個檔案移到資源回收筒", paths.len());
+        let next = self.files.len().checked_sub(1).map(|last| self.subdirs.len() + first.min(last));
+        self.select_one(next);
+    }
+
+    fn delete_confirmed(&mut self, ctx: &egui::Context, path: PathBuf) {
         if let Err(e) = trash::delete(&path) {
             self.status = format!("刪除失敗：{e}");
-            return false;
+            return;
         }
         let _ = self.catalog.remove(&path);
         let was_view = self.mode == Mode::View;
@@ -783,7 +806,6 @@ impl App {
         } else {
             self.select_one(Some(self.subdirs.len() + index.min(self.files.len() - 1)));
         }
-        true
     }
 
     // ── 背景結果 ──
@@ -824,7 +846,7 @@ impl App {
         if total > MAX_THUMB_BYTES {
             // 從最近用過的開始留，留到預算的三分之二為止
             let mut slots: Vec<(u64, usize)> = self.thumbs.values().map(|s| (s.last_used, bytes(s))).collect();
-            slots.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            slots.sort_unstable_by_key(|slot| std::cmp::Reverse(slot.0));
             let (mut kept, mut cutoff) = (0usize, u64::MAX);
             for (used, size) in slots {
                 kept += size;
@@ -978,7 +1000,8 @@ impl App {
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::A)) {
             self.picked = (0..total).collect();
-            self.sel = self.sel.or(Some(0));
+            // 焦點放在第一個檔案上（沒有檔案才落在子資料夾），屬性面板才看得到東西
+            self.sel = self.sel.or(Some(self.subdirs.len().min(total - 1)));
         }
 
         if pressed(Key::Enter) {
@@ -1106,7 +1129,7 @@ impl App {
         // 游標在縮圖區內（扣掉捲軸），而且上面沒有蓋著其他視窗或下拉選單
         let (grid_ctx, grid_layer) = (ui.ctx().clone(), ui.layer_id());
         let on_grid = move |p: Pos2| {
-            view.contains(p) && p.x < view.right() - bar && grid_ctx.layer_id_at(p).map_or(true, |layer| layer == grid_layer)
+            view.contains(p) && p.x < view.right() - bar && grid_ctx.layer_id_at(p).is_none_or(|layer| layer == grid_layer)
         };
         let to_content = |p: Pos2, offset: f32| pos2(p.x - view.left(), p.y - view.top() + offset);
         if !down {
@@ -1191,7 +1214,8 @@ impl App {
                             } else if mods.command {
                                 // Ctrl：切換這一格
                                 if self.picked.remove(&index) {
-                                    self.sel = self.picked.first().copied();
+                                    // 焦點移到離這一格最近、還選著的那格
+                                    self.sel = self.picked.iter().copied().min_by_key(|i| i.abs_diff(index));
                                 } else {
                                     self.picked.insert(index);
                                     self.sel = Some(index);
@@ -1285,8 +1309,8 @@ impl App {
             let painter = ui.painter().with_clip_rect(view);
             painter.rect_filled(rect, 0.0, selection_color.gamma_multiply(0.3));
             painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, Color32::from_rgb(120, 190, 255)), egui::StrokeKind::Inside);
-        } else if !clicked_cell && ui.input(|i| i.pointer.primary_clicked()) && pointer.is_some_and(on_grid) {
-            // 點空白處取消選取
+        } else if !clicked_cell && !mods.command && !mods.shift && ui.input(|i| i.pointer.primary_clicked()) && pointer.is_some_and(on_grid) {
+            // 點空白處取消選取（按著 Ctrl／Shift 是要加選，點歪了不清掉）
             self.select_one(None);
         }
 
@@ -1641,19 +1665,9 @@ impl App {
         match decision {
             Some(true) => {
                 self.confirm_delete = None;
-                let total = paths.len();
-                let mut done = 0;
-                for path in paths {
-                    if self.delete_confirmed(ctx, path) {
-                        done += 1;
-                    }
-                }
-                if total > 1 {
-                    self.status = if done == total {
-                        format!("已將 {done} 個檔案移到資源回收筒")
-                    } else {
-                        format!("{done} 個已移到資源回收筒，{} 個刪除失敗", total - done)
-                    };
+                match <[PathBuf; 1]>::try_from(paths) {
+                    Ok([path]) => self.delete_confirmed(ctx, path),
+                    Err(paths) => self.delete_many(paths),
                 }
             }
             Some(false) => self.confirm_delete = None,
