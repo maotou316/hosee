@@ -1097,8 +1097,8 @@ impl App {
         if self.tree_focus {
             if let Some(permanent) = self.delete_key(ctx) {
                 self.delete_current_dir(permanent);
+                return;
             }
-            return;
         }
         if total == 0 {
             return;
@@ -1133,10 +1133,13 @@ impl App {
             target = Some(total - 1);
         }
         if let Some(target) = target {
+            // 在縮圖區移動選取：Delete 回到作用在縮圖區
+            self.tree_focus = false;
             self.select_one(Some(target));
             self.scroll_to_sel = true;
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::A)) {
+            self.tree_focus = false;
             self.picked = (0..total).collect();
             // 焦點放在第一個檔案上（沒有檔案才落在子資料夾），屬性面板才看得到東西
             self.sel = self.sel.or(Some(self.subdirs.len().min(total - 1)));
@@ -1600,7 +1603,7 @@ impl App {
         let tree = egui::SidePanel::left("tree").resizable(true).default_width(240.0).show(ctx, |ui| self.ui_tree(ui)).response.rect;
         egui::SidePanel::right("props").resizable(true).default_width(270.0).show(ctx, |ui| self.ui_properties(ui));
         let grid = egui::CentralPanel::default().show(ctx, |ui| self.ui_grid(ui)).response.rect;
-        // 最後點哪一區，Delete 就作用在哪一區；在縮圖區用方向鍵移動也算回到縮圖區
+        // 最後點哪一區，Delete 就作用在哪一區（縮圖區的方向鍵、Ctrl+A 在 keys_manage 交回焦點）
         if self.confirm_delete.is_none() {
             let press = ctx.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten());
             if let Some(p) = press {
@@ -1609,10 +1612,6 @@ impl App {
                 } else if grid.contains(p) {
                     self.tree_focus = false;
                 }
-            }
-            let grid_keys = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Home, Key::End, Key::PageUp, Key::PageDown];
-            if !ctx.wants_keyboard_input() && ctx.input(|i| grid_keys.iter().any(|k| i.key_pressed(*k))) {
-                self.tree_focus = false;
             }
         }
     }
