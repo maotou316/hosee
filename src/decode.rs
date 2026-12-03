@@ -4,10 +4,13 @@
 //! `IDP_GetImageInfo`／`IDP_OpenImage`／`IDP_PageDecode` 等函式。
 //! 這裡用 `Decoder` trait 對應同一個概念：主程式只認介面，不認格式。
 
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage};
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader, RgbImage, RgbaImage};
+
+use crate::{archive, exifedit};
 
 /// 影像基本資訊（對應 `IDP_GetImageInfo`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,15 +19,27 @@ pub struct ImageInfo {
     pub height: u32,
 }
 
-/// 解碼器介面（對應 ACDSee 的 IDP 外掛介面）。
+/// 解碼器介面（對應 ACDSee 的 IDP 外掛介面）。來源可能是一般檔案，也可能是壓縮檔內的檔案。
 pub trait Decoder: Send + Sync {
     fn name(&self) -> &'static str;
     /// 支援的副檔名（小寫、不含點）。
     fn extensions(&self) -> &'static [&'static str];
-    /// 只讀檔頭取得尺寸，不解碼像素。
-    fn info(&self, path: &Path) -> Result<ImageInfo>;
     /// 完整解碼，並已套用 EXIF 方向。
     fn decode(&self, path: &Path) -> Result<DynamicImage>;
+    /// 為了做縮圖而解碼：只保證最長邊不小於 `max_side`。回傳（影像, 原圖尺寸）。
+    fn decode_for_thumb(&self, path: &Path, _max_side: u32) -> Result<(DynamicImage, (u32, u32))> {
+        let img = self.decode(path)?;
+        let orig = (img.width(), img.height());
+        Ok((img, orig))
+    }
+}
+
+fn ext_of(path: &Path) -> String {
+    path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+fn is_jpeg_ext(ext: &str) -> bool {
+    matches!(ext, "jpg" | "jpeg" | "jpe" | "jfif")
 }
 
 /// 內建解碼器：包裝 `image` crate（對應 ACDSee 的 `IDE_ACDStd.apl` 標準格式外掛）。
@@ -37,23 +52,13 @@ impl Decoder for StdDecoder {
 
     fn extensions(&self) -> &'static [&'static str] {
         &[
-            "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "dib", "tif", "tiff", "webp", "ico",
+            "jpg", "jpeg", "jpe", "jfif", "png", "apng", "gif", "bmp", "dib", "tif", "tiff", "webp", "ico",
             "tga", "pnm", "pbm", "pgm", "ppm", "qoi", "hdr", "dds",
         ]
     }
 
-    fn info(&self, path: &Path) -> Result<ImageInfo> {
-        let (width, height) = ImageReader::open(path)
-            .with_context(|| format!("無法開啟 {}", path.display()))?
-            .with_guessed_format()?
-            .into_dimensions()?;
-        Ok(ImageInfo { width, height })
-    }
-
     fn decode(&self, path: &Path) -> Result<DynamicImage> {
-        let mut reader = ImageReader::open(path)
-            .with_context(|| format!("無法開啟 {}", path.display()))?
-            .with_guessed_format()?;
+        let mut reader = ImageReader::new(archive::open(path)?).with_guessed_format()?;
         reader.no_limits();
         let mut decoder = reader.into_decoder()?;
         // 相機直拍的照片靠 EXIF Orientation 標記方向，不轉會躺著
@@ -62,9 +67,166 @@ impl Decoder for StdDecoder {
         img.apply_orientation(orientation);
         Ok(img)
     }
+
+    fn decode_for_thumb(&self, path: &Path, max_side: u32) -> Result<(DynamicImage, (u32, u32))> {
+        if is_jpeg_ext(&ext_of(path)) {
+            if let Ok(result) = decode_jpeg_scaled(archive::open(path)?, max_side, exif_orientation(path)) {
+                return Ok(result);
+            }
+        }
+        let img = self.decode(path)?;
+        let orig = (img.width(), img.height());
+        Ok((img, orig))
+    }
 }
 
-static DECODERS: &[&dyn Decoder] = &[&StdDecoder];
+/// JPEG XL（純 Rust 的 jxl-oxide）。
+pub struct JxlDecoder;
+
+impl Decoder for JxlDecoder {
+    fn name(&self) -> &'static str {
+        "jxl"
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["jxl"]
+    }
+
+    fn decode(&self, path: &Path) -> Result<DynamicImage> {
+        let decoder = jxl_oxide::integration::JxlDecoder::new(archive::open(path)?).context("JPEG XL 檔頭錯誤")?;
+        Ok(DynamicImage::from_decoder(decoder)?)
+    }
+}
+
+/// 相機 RAW：讀檔案裡內嵌的 JPEG 預覽圖，比真的解 RAW 快上百倍；
+/// 找不到預覽圖時交給 Windows 的 RAW 影像延伸模組。
+pub struct RawDecoder;
+
+/// 在 RAW 檔裡找最大的一張內嵌 JPEG（不含無失真 JPEG，那是感光元件的原始資料）。
+/// 回傳（開頭位移, 尺寸）。
+pub fn raw_preview(bytes: &[u8]) -> Option<(usize, (u32, u32))> {
+    let mut best: Option<(usize, (u32, u32))> = None;
+    let mut at = 0;
+    let mut tried = 0;
+    while let Some(found) = bytes[at..].windows(3).position(|w| w == [0xFF, 0xD8, 0xFF]) {
+        let start = at + found;
+        at = start + 3;
+        tried += 1;
+        if tried > 256 {
+            break;
+        }
+        let mut decoder = jpeg_decoder::Decoder::new(&bytes[start..]);
+        if decoder.read_info().is_err() {
+            continue;
+        }
+        let Some(info) = decoder.info() else { continue };
+        if info.coding_process == jpeg_decoder::CodingProcess::Lossless || info.width < 16 || info.height < 16 {
+            continue;
+        }
+        let size = (info.width as u32, info.height as u32);
+        if best.is_none_or(|(_, b)| size.0 as u64 * size.1 as u64 > b.0 as u64 * b.1 as u64) {
+            best = Some((start, size));
+        }
+    }
+    best
+}
+
+fn exif_orientation_of(bytes: &[u8]) -> Option<image::metadata::Orientation> {
+    let exif = exif::Reader::new().read_from_container(&mut std::io::Cursor::new(bytes)).ok()?;
+    let value = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?.value.get_uint(0)?;
+    image::metadata::Orientation::from_exif(value as u8)
+}
+
+impl RawDecoder {
+    fn preview(&self, path: &Path, max_side: Option<u32>) -> Result<(DynamicImage, (u32, u32))> {
+        let bytes = archive::read_all(path)?;
+        let found = raw_preview(&bytes);
+        let from_preview = |start: usize| {
+            decode_jpeg_scaled(std::io::Cursor::new(&bytes[start..]), max_side.unwrap_or(u32::MAX), exif_orientation_of(&bytes))
+        };
+        // 有些相機（尤其手機的 DNG）只放很小的預覽圖，檢視時太糊；這種情況改請系統真的解 RAW
+        let enough = match max_side {
+            Some(m) => m / 2,
+            None => 1600,
+        };
+        if let Some((start, _)) = found.filter(|(_, s)| s.0.max(s.1) >= enough) {
+            if let Ok(result) = from_preview(start) {
+                return Ok(result);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let in_archive = archive::member(path).is_some();
+            let wic = crate::wic::decode(path, in_archive.then_some(bytes.as_slice()), max_side);
+            if wic.is_ok() {
+                return wic;
+            }
+        }
+        match found {
+            Some((start, _)) => from_preview(start),
+            None => anyhow::bail!("{} 沒有內嵌預覽圖，系統也無法解碼", path.display()),
+        }
+    }
+}
+
+impl Decoder for RawDecoder {
+    fn name(&self) -> &'static str {
+        "raw"
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &[
+            "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "dng", "orf", "rw2", "raf", "pef", "srw", "x3f",
+            "3fr", "iiq", "rwl", "mrw", "erf", "kdc", "dcr", "mos",
+        ]
+    }
+
+    fn decode(&self, path: &Path) -> Result<DynamicImage> {
+        self.preview(path, None).map(|(img, _)| img)
+    }
+
+    fn decode_for_thumb(&self, path: &Path, max_side: u32) -> Result<(DynamicImage, (u32, u32))> {
+        self.preview(path, Some(max_side))
+    }
+}
+
+/// HEIC／HEIF／AVIF：交給 Windows 的 WIC（需要系統裝了對應的延伸模組）。
+#[cfg(windows)]
+pub struct WicDecoder;
+
+#[cfg(windows)]
+impl WicDecoder {
+    fn run(&self, path: &Path, max_side: Option<u32>) -> Result<(DynamicImage, (u32, u32))> {
+        match archive::read(path) {
+            Some(bytes) => crate::wic::decode(path, Some(&bytes?), max_side),
+            None => crate::wic::decode(path, None, max_side),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Decoder for WicDecoder {
+    fn name(&self) -> &'static str {
+        "wic"
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["heic", "heif", "hif", "avif"]
+    }
+
+    fn decode(&self, path: &Path) -> Result<DynamicImage> {
+        self.run(path, None).map(|(img, _)| img)
+    }
+
+    fn decode_for_thumb(&self, path: &Path, max_side: u32) -> Result<(DynamicImage, (u32, u32))> {
+        self.run(path, Some(max_side))
+    }
+}
+
+#[cfg(windows)]
+static DECODERS: &[&dyn Decoder] = &[&StdDecoder, &JxlDecoder, &RawDecoder, &WicDecoder];
+#[cfg(not(windows))]
+static DECODERS: &[&dyn Decoder] = &[&StdDecoder, &JxlDecoder, &RawDecoder];
 
 /// 依副檔名找解碼器（對應 ACDSee 啟動時掃 PlugIns 目錄建立的格式對照表）。
 pub fn decoder_for(path: &Path) -> Option<&'static dyn Decoder> {
@@ -86,23 +248,26 @@ pub fn decode(path: &Path) -> Result<DynamicImage> {
 }
 
 pub fn info(path: &Path) -> Result<ImageInfo> {
-    decoder_for(path)
-        .with_context(|| format!("不支援的格式：{}", path.display()))?
-        .info(path)
+    let decoder = decoder_for(path).with_context(|| format!("不支援的格式：{}", path.display()))?;
+    if decoder.name() == "std" {
+        let (width, height) = ImageReader::new(archive::open(path)?).with_guessed_format()?.into_dimensions()?;
+        return Ok(ImageInfo { width, height });
+    }
+    let (_, (width, height)) = decoder.decode_for_thumb(path, 1)?;
+    Ok(ImageInfo { width, height })
 }
 
 fn exif_orientation(path: &Path) -> Option<image::metadata::Orientation> {
-    let file = std::fs::File::open(path).ok()?;
-    let exif = exif::Reader::new().read_from_container(&mut std::io::BufReader::new(file)).ok()?;
+    let mut reader = archive::open(path).ok()?;
+    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
     let value = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?.value.get_uint(0)?;
     image::metadata::Orientation::from_exif(value as u8)
 }
 
 /// JPEG 專用的快速路徑：解碼時就直接縮成 1/2、1/4 或 1/8（DCT 縮放），
 /// 不必先解出完整的幾千萬像素。回傳的影像最長邊不小於 `max_side`（除非原圖本來就比較小）。
-fn decode_jpeg_scaled(path: &Path, max_side: u32) -> Result<(DynamicImage, (u32, u32))> {
-    let file = std::io::BufReader::new(std::fs::File::open(path)?);
-    let mut decoder = jpeg_decoder::Decoder::new(file);
+fn decode_jpeg_scaled(reader: impl Read, max_side: u32, orientation: Option<image::metadata::Orientation>) -> Result<(DynamicImage, (u32, u32))> {
+    let mut decoder = jpeg_decoder::Decoder::new(reader);
     decoder.read_info()?;
     let info = decoder.info().context("讀不到 JPEG 檔頭")?;
     let (w, h) = (info.width as u32, info.height as u32);
@@ -118,7 +283,7 @@ fn decode_jpeg_scaled(path: &Path, max_side: u32) -> Result<(DynamicImage, (u32,
         _ => anyhow::bail!("快速路徑不處理這種 JPEG 像素格式"),
     };
     let mut orig = (w, h);
-    if let Some(orientation) = exif_orientation(path) {
+    if let Some(orientation) = orientation {
         img.apply_orientation(orientation);
         // 轉了 90 度的照片，寬高要對調
         if img.width() == sh && img.height() == sw && sw != sh {
@@ -129,17 +294,67 @@ fn decode_jpeg_scaled(path: &Path, max_side: u32) -> Result<(DynamicImage, (u32,
 }
 
 /// 為了做縮圖而解碼：不需要完整解析度，只保證最長邊不小於 `max_side`。
-/// 回傳（影像, 原圖尺寸）。JPEG 走縮小解碼，其他格式或快速路徑失敗時照常完整解碼。
+/// 回傳（影像, 原圖尺寸）。
 pub fn decode_for_thumb(path: &Path, max_side: u32) -> Result<(DynamicImage, (u32, u32))> {
-    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif") {
-        if let Ok(result) = decode_jpeg_scaled(path, max_side) {
-            return Ok(result);
+    decoder_for(path)
+        .with_context(|| format!("不支援的格式：{}", path.display()))?
+        .decode_for_thumb(path, max_side)
+}
+
+/// 動畫的一格。
+pub struct Frame {
+    pub image: RgbaImage,
+    pub delay_ms: u32,
+}
+
+/// 所有格子加起來最多佔這麼多記憶體，超過的部分就不播了。
+const MAX_ANIMATION_BYTES: usize = 1 << 30;
+
+fn collect_frames(frames: image::Frames<'_>) -> Result<Vec<Frame>> {
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    for frame in frames {
+        let frame = frame?;
+        let (numer, denom) = frame.delay().numer_denom_ms();
+        let ms = if denom == 0 { 0 } else { numer / denom };
+        // 瀏覽器的慣例：太短（0 或 10ms）的延遲當成 100ms，不然會快得不像話
+        let delay_ms = if ms < 20 { 100 } else { ms };
+        let image = frame.into_buffer();
+        bytes += image.as_raw().len();
+        out.push(Frame { image, delay_ms });
+        if bytes > MAX_ANIMATION_BYTES {
+            break;
         }
     }
-    let img = decode(path)?;
-    let orig = (img.width(), img.height());
-    Ok((img, orig))
+    Ok(out)
+}
+
+fn webp_frames(reader: Box<dyn archive::ReadSeek>) -> Result<Option<Vec<Frame>>> {
+    let decoder = image::codecs::webp::WebPDecoder::new(reader)?;
+    if !decoder.has_animation() {
+        return Ok(None);
+    }
+    collect_frames(decoder.into_frames()).map(Some)
+}
+
+fn png_frames(reader: Box<dyn archive::ReadSeek>) -> Result<Option<Vec<Frame>>> {
+    let decoder = image::codecs::png::PngDecoder::new(reader)?;
+    if !decoder.is_apng()? {
+        return Ok(None);
+    }
+    collect_frames(decoder.apng()?.into_frames()).map(Some)
+}
+
+/// 動畫（GIF、動態 WebP、APNG）解出每一格；不是動畫或只有一格就回 None，照一般影像處理。
+pub fn decode_animation(path: &Path) -> Result<Option<Vec<Frame>>> {
+    let reader = || archive::open(path);
+    let frames = match ext_of(path).as_str() {
+        "gif" => collect_frames(image::codecs::gif::GifDecoder::new(reader()?)?.into_frames()).map(Some)?,
+        "webp" => webp_frames(reader()?)?,
+        "png" | "apng" => png_frames(reader()?)?,
+        _ => None,
+    };
+    Ok(frames.filter(|f| f.len() > 1))
 }
 
 /// 把影像等比例縮到最長邊不超過 `max_side`，並把透明區域壓到深灰底，
@@ -202,29 +417,82 @@ pub fn crop_to_file(src: &Path, quarter_turns: u8, x: u32, y: u32, w: u32, h: u3
     anyhow::ensure!(w > 0 && h > 0 && inside, "裁切範圍超出影像（{}x{}）", img.width(), img.height());
     let out = img.crop_imm(x, y, w, h);
 
-    const WRITABLE: &[&str] = &["jpg", "jpeg", "png", "bmp", "tif", "tiff", "webp", "qoi", "tga"];
-    let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let ext = if WRITABLE.contains(&ext.as_str()) { ext.as_str() } else { "png" };
+    let ext = writable_ext(src);
     let dest = unique_sibling(src, "_crop", ext);
-
-    let result: Result<()> = (|| {
-        match ext {
-            "jpg" | "jpeg" => {
-                let file = std::io::BufWriter::new(std::fs::File::create(&dest)?);
-                image::codecs::jpeg::JpegEncoder::new_with_quality(file, 92).encode_image(&out.to_rgb8())?;
-            }
-            // PNG、TIFF 能存 16 位元，保留原本的位元深度
-            "png" | "tif" | "tiff" => out.save(&dest)?,
-            _ if out.color().has_alpha() => out.to_rgba8().save(&dest)?,
-            _ => out.to_rgb8().save(&dest)?,
-        }
-        Ok(())
-    })();
-    if let Err(e) = result {
+    let bytes = encode_as(&out, ext)?;
+    // 原檔的 EXIF（相機、拍攝時間、GPS…）帶過去；像素已經轉正，方向改回 1，內嵌的舊縮圖拿掉
+    let exif = source_exif(src).and_then(|t| exifedit::set_orientation(&t, 1).ok()).and_then(|t| exifedit::strip_thumbnail(&t).ok());
+    let bytes = match (ext, exif) {
+        ("jpg" | "jpeg", Some(tiff)) => exifedit::jpeg_set_exif(&bytes, &tiff).unwrap_or(bytes),
+        ("png", Some(tiff)) => exifedit::png_set_exif(&bytes, &tiff).unwrap_or(bytes),
+        _ => bytes,
+    };
+    if let Err(e) = std::fs::write(&dest, &bytes) {
         let _ = std::fs::remove_file(&dest);
-        return Err(e.context(format!("無法寫入 {}", dest.display())));
+        return Err(anyhow::Error::from(e).context(format!("無法寫入 {}", dest.display())));
     }
     Ok(dest)
+}
+
+/// 能寫回的格式（小寫副檔名）；其他格式另存時改存 PNG。
+const WRITABLE: &[&str] = &["jpg", "jpeg", "png", "bmp", "tif", "tiff", "webp", "qoi", "tga"];
+
+fn writable_ext(path: &Path) -> &'static str {
+    let ext = ext_of(path);
+    WRITABLE.iter().copied().find(|w| *w == ext).unwrap_or("png")
+}
+
+/// 依副檔名編碼成檔案內容。
+fn encode_as(img: &DynamicImage, ext: &str) -> Result<Vec<u8>> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    match ext {
+        "jpg" | "jpeg" => image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 92).encode_image(&img.to_rgb8())?,
+        // PNG、TIFF 能存 16 位元，保留原本的位元深度
+        "png" => img.write_to(&mut buf, image::ImageFormat::Png)?,
+        "tif" | "tiff" => img.write_to(&mut buf, image::ImageFormat::Tiff)?,
+        other => {
+            let format = image::ImageFormat::from_extension(other).context("不支援寫入這種格式")?;
+            if img.color().has_alpha() {
+                DynamicImage::ImageRgba8(img.to_rgba8()).write_to(&mut buf, format)?
+            } else {
+                DynamicImage::ImageRgb8(img.to_rgb8()).write_to(&mut buf, format)?
+            }
+        }
+    }
+    Ok(buf.into_inner())
+}
+
+/// 原檔的 EXIF（TIFF 本體）。TIFF／RAW 整個檔案就是 TIFF 結構，太大放不進 JPEG，略過。
+fn source_exif(src: &Path) -> Option<Vec<u8>> {
+    let mut reader = archive::open(src).ok()?;
+    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
+    let buf = exif.buf();
+    (buf.len() < 60_000).then(|| buf.to_vec())
+}
+
+/// 把畫面上的旋轉存回檔案。
+/// JPEG 只改 EXIF 的方向欄位，影像資料一個位元組都不動（無失真）；
+/// 其他能寫回的格式把像素轉好重新存檔（這些格式的編碼器都是無失真的）。
+pub fn rotate_file(path: &Path, quarter_turns: u8) -> Result<()> {
+    let turns = quarter_turns % 4;
+    anyhow::ensure!(turns != 0, "沒有旋轉");
+    let ext = ext_of(path);
+    if is_jpeg_ext(&ext) {
+        let bytes = std::fs::read(path)?;
+        let tiff = exifedit::jpeg_exif(&bytes).map(<[u8]>::to_vec).unwrap_or_else(|| exifedit::minimal(1));
+        let current = exifedit::orientation(&tiff).unwrap_or(1);
+        let tiff = exifedit::set_orientation(&tiff, exifedit::compose_orientation(current, turns))?;
+        crate::fileops::write_replace(path, &exifedit::jpeg_set_exif(&bytes, &tiff)?)?;
+        return Ok(());
+    }
+    anyhow::ensure!(WRITABLE.contains(&ext.as_str()), "{} 格式不能存回，請用裁切另存新檔", ext.to_uppercase());
+    let img = decode(path)?;
+    let img = match turns {
+        1 => img.rotate90(),
+        2 => img.rotate180(),
+        _ => img.rotate270(),
+    };
+    crate::fileops::write_replace(path, &encode_as(&img, &ext)?)
 }
 
 #[cfg(test)]
@@ -333,6 +601,146 @@ mod tests {
         let out = crop_to_file(&ico, 0, 0, 0, 16, 16).unwrap();
         assert_eq!(out, dir.join("i_crop.png"));
         assert_eq!(image::open(&out).unwrap().get_pixel(3, 3).0, [0, 255, 0, 128]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn jpeg_with_exif(path: &std::path::Path, w: u32, h: u32, tiff: &[u8]) {
+        let img = RgbImage::from_fn(w, h, |x, _| if x < w / 2 { Rgb([250, 0, 0]) } else { Rgb([0, 0, 250]) });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95).encode_image(&img).unwrap();
+        std::fs::write(path, crate::exifedit::jpeg_set_exif(&jpeg, tiff).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn jpeg旋轉存回只改exif方向_影像資料不變() {
+        let dir = temp_dir("rotate");
+        let jpg = dir.join("r.jpg");
+        jpeg_with_exif(&jpg, 40, 20, &crate::exifedit::minimal(1));
+        let pixels_before = image::load_from_memory(&std::fs::read(&jpg).unwrap()).unwrap();
+
+        rotate_file(&jpg, 1).unwrap();
+        let img = decode(&jpg).unwrap();
+        assert_eq!(img.dimensions(), (20, 40));
+        // 左上角原本是紅色那半邊的頂端，順時針轉 90 度後到了右上角
+        assert!(img.get_pixel(19, 0).0[0] > 200);
+        // 原始像素一模一樣（只動了 EXIF）
+        let raw = image::load_from_memory_with_format(&std::fs::read(&jpg).unwrap(), image::ImageFormat::Jpeg).unwrap();
+        assert_eq!(raw.as_bytes(), pixels_before.as_bytes());
+
+        rotate_file(&jpg, 3).unwrap();
+        assert_eq!(decode(&jpg).unwrap().dimensions(), (40, 20));
+        // 沒有 EXIF 的 JPEG 也行
+        let bare = dir.join("bare.jpg");
+        RgbImage::new(8, 4).save(&bare).unwrap();
+        rotate_file(&bare, 2).unwrap();
+        assert_eq!(decode(&bare).unwrap().dimensions(), (8, 4));
+        // PNG 重新存檔
+        let png = dir.join("p.png");
+        RgbImage::from_fn(6, 3, |x, y| Rgb([x as u8, y as u8, 0])).save(&png).unwrap();
+        rotate_file(&png, 1).unwrap();
+        let img = decode(&png).unwrap();
+        assert_eq!(img.dimensions(), (3, 6));
+        assert_eq!(img.get_pixel(2, 0).0[..2], [0, 0]);
+        // 不能寫回的格式要拒絕
+        let ico = dir.join("i.ico");
+        image::RgbaImage::new(16, 16).save(&ico).unwrap();
+        assert!(rotate_file(&ico, 1).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 裁切另存保留exif_方向改回1() {
+        let dir = temp_dir("cropexif");
+        let src = dir.join("c.jpg");
+        // 原檔方向是 6（要順時針轉 90 度）
+        let tiff = crate::exifedit::set_orientation(&crate::exifedit::minimal(6), 6).unwrap();
+        jpeg_with_exif(&src, 40, 20, &tiff);
+        assert_eq!(decode(&src).unwrap().dimensions(), (20, 40));
+        let out = crop_to_file(&src, 0, 0, 0, 10, 30).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        let exif = crate::exifedit::jpeg_exif(&bytes).expect("要帶著 EXIF");
+        assert_eq!(crate::exifedit::orientation(exif), Some(1));
+        assert_eq!(decode(&out).unwrap().dimensions(), (10, 30));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gif動畫解出每一格_單格不算動畫() {
+        let dir = temp_dir("gif");
+        let gif = dir.join("a.gif");
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(std::fs::File::create(&gif).unwrap());
+            for (i, ms) in [(0u8, 50u32), (100, 5), (200, 300)] {
+                let frame = image::Frame::from_parts(
+                    image::RgbaImage::from_pixel(5, 4, image::Rgba([i, 0, 0, 255])),
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(ms, 1),
+                );
+                enc.encode_frame(frame).unwrap();
+            }
+        }
+        let frames = decode_animation(&gif).unwrap().unwrap();
+        assert_eq!(frames.len(), 3);
+        // GIF 的延遲以 10ms 為單位；太短的當成 100ms
+        assert_eq!(frames.iter().map(|f| f.delay_ms).collect::<Vec<_>>(), [50, 100, 300]);
+        assert_eq!(frames[2].image.dimensions(), (5, 4));
+
+        let still = dir.join("s.png");
+        RgbImage::new(3, 3).save(&still).unwrap();
+        assert!(decode_animation(&still).unwrap().is_none());
+        assert!(decode_animation(&dir.join("x.jpg")).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw檔挑最大的內嵌預覽圖() {
+        let jpeg = |w: u32, h: u32| {
+            let mut buf = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut buf).encode_image(&RgbImage::new(w, h)).unwrap();
+            buf
+        };
+        // 假的 RAW：檔頭、小預覽、雜訊、大預覽、更多雜訊
+        let mut raw = b"II*\0\x08\0\0\0".to_vec();
+        raw.extend(vec![7u8; 100]);
+        let small_at = raw.len();
+        raw.extend(jpeg(160, 120));
+        raw.extend([0xFF, 0xD8, 0xFF, 0x00, 1, 2, 3]);
+        let big_at = raw.len();
+        raw.extend(jpeg(640, 480));
+        raw.extend(vec![9u8; 50]);
+        assert_eq!(raw_preview(&raw), Some((big_at, (640, 480))));
+        assert_eq!(raw_preview(&raw[..big_at]), Some((small_at, (160, 120))));
+        assert_eq!(raw_preview(b"no jpeg here"), None);
+
+        let dir = temp_dir("raw");
+        let nef = dir.join("x.NEF");
+        std::fs::write(&nef, &raw).unwrap();
+        assert!(is_supported(&nef));
+        let (img, orig) = decode_for_thumb(&nef, 256).unwrap();
+        assert_eq!(orig, (640, 480));
+        assert!(img.width() >= 256 && img.width() < 640);
+        assert_eq!(decode(&nef).unwrap().dimensions(), (640, 480));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 壓縮檔內的圖可以解碼與做縮圖() {
+        use std::io::Write;
+        let dir = temp_dir("zipdecode");
+        let mut jpg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpg).encode_image(&RgbImage::new(600, 300)).unwrap();
+        let book = dir.join("b.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&book).unwrap());
+        zip.start_file("p/1.jpg", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&jpg).unwrap();
+        zip.finish().unwrap();
+        let inner = book.join("p").join("1.jpg");
+        assert_eq!(decode(&inner).unwrap().dimensions(), (600, 300));
+        let (thumb, orig) = decode_for_thumb(&inner, 256).unwrap();
+        assert_eq!(orig, (600, 300));
+        assert_eq!(thumb.width(), 300);
+        assert_eq!(info(&inner).unwrap(), ImageInfo { width: 600, height: 300 });
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

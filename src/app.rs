@@ -1,17 +1,20 @@
 //! 介面：管理模式（資料夾樹＋縮圖格＋屬性）與檢視模式（單張、縮放、前後翻）。
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Sense, TextureHandle, TextureOptions, Vec2,
 };
 
 use crate::catalog::Catalog;
-use crate::loader::{mtime_secs, Loaded, Loader, Tier};
-use crate::{decode, meta};
+use crate::fileops::{self, Transfer, Undo};
+use crate::loader::{self, mtime_secs, Loaded, Loader, Tier};
+use crate::{archive, decode, dupes, meta};
 
 /// 縮圖貼圖佔用的記憶體上限，超過就丟掉最久沒畫到的。
 /// 用位元組算而不是張數：縮圖最大到 1024px，一張就可能 4 MB。
@@ -20,6 +23,12 @@ const MAX_THUMB_BYTES: usize = 768 * 1024 * 1024;
 const READ_AHEAD: [isize; 4] = [0, 1, -1, 2];
 /// 縮圖格的顯示大小範圍（上限等於存進目錄資料庫的縮圖邊長，再大就會糊）。
 const THUMB_RANGE: std::ops::RangeInclusive<f32> = 64.0..=crate::loader::THUMB_SIDE as f32;
+/// 縮圖格裡日期分組標題列的高度。
+const HEADER_HEIGHT: f32 = 30.0;
+/// 復原堆疊最多記幾步。
+const MAX_UNDO: usize = 30;
+/// 「複製／移動到」記住最近幾個目的地。
+const MAX_RECENT: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -31,18 +40,37 @@ enum Mode {
 pub enum SortKey {
     Name,
     Date,
+    Taken,
     Size,
     Type,
 }
 
 impl SortKey {
+    const ALL: [SortKey; 5] = [SortKey::Name, SortKey::Date, SortKey::Taken, SortKey::Size, SortKey::Type];
+
     fn label(self) -> &'static str {
         match self {
             SortKey::Name => "名稱",
             SortKey::Date => "修改日期",
+            SortKey::Taken => "拍攝日期",
             SortKey::Size => "大小",
             SortKey::Type => "類型",
         }
+    }
+
+    fn config(self) -> &'static str {
+        match self {
+            SortKey::Name => "name",
+            SortKey::Date => "date",
+            SortKey::Taken => "taken",
+            SortKey::Size => "size",
+            SortKey::Type => "type",
+        }
+    }
+
+    /// 可以依日期分組的排序方式
+    fn is_date(self) -> bool {
+        matches!(self, SortKey::Date | SortKey::Taken)
     }
 }
 
@@ -59,6 +87,18 @@ pub struct FileEntry {
     pub size: u64,
     pub mtime: i64,
     pub rating: u8,
+    /// 拍攝時間（當地時間秒數）；None 是還沒讀或沒有 EXIF
+    pub taken: Option<i64>,
+}
+
+impl FileEntry {
+    /// 依日期排序、分組用的時間（當地時間秒數）：依拍攝日期時沒有 EXIF 就用修改時間。
+    pub fn date_key(&self, key: SortKey) -> i64 {
+        match (key, self.taken) {
+            (SortKey::Taken, Some(t)) => t,
+            _ => loader::local_secs(self.mtime),
+        }
+    }
 }
 
 struct ThumbSlot {
@@ -88,11 +128,228 @@ pub fn crop_pixels(sel: Rect, size: (u32, u32)) -> (u32, u32, u32, u32) {
 }
 
 enum FullSlot {
-    Ready { tex: TextureHandle, orig: (u32, u32) },
+    /// `frames` 是動畫的每一格與顯示毫秒數，一般影像只有一格
+    Ready { frames: Vec<(TextureHandle, u32)>, orig: (u32, u32), started: Instant },
     Failed(String),
 }
 
+impl FullSlot {
+    /// 現在該顯示哪一格，以及離換下一格還有多久（不是動畫就是 None）。
+    fn current(frames: &[(TextureHandle, u32)], started: Instant) -> (&TextureHandle, Option<Duration>) {
+        let total: u64 = frames.iter().map(|f| f.1 as u64).sum();
+        if frames.len() < 2 || total == 0 {
+            return (&frames[0].0, None);
+        }
+        let mut t = started.elapsed().as_millis() as u64 % total;
+        for (tex, delay) in frames {
+            if t < *delay as u64 {
+                return (tex, Some(Duration::from_millis(*delay as u64 - t)));
+            }
+            t -= *delay as u64;
+        }
+        (&frames[0].0, Some(Duration::from_millis(frames[0].1 as u64)))
+    }
+}
+
+/// 改名對話框。
+struct RenameDialog {
+    paths: Vec<PathBuf>,
+    /// 單一檔案：完整新檔名；多個檔案：範本
+    text: String,
+    start: u32,
+    digits: usize,
+    focus: bool,
+}
+
+/// 重複照片視窗。
+struct DupesWindow {
+    scan: Option<dupes::Scan>,
+    hashes: Vec<(PathBuf, u64)>,
+    max_distance: u32,
+    groups: Vec<Vec<usize>>,
+    /// 勾選要刪除的
+    marked: HashSet<PathBuf>,
+    textures: HashMap<PathBuf, Option<TextureHandle>>,
+}
+
+impl DupesWindow {
+    fn regroup(&mut self) {
+        let hashes: Vec<u64> = self.hashes.iter().map(|h| h.1).collect();
+        self.groups = dupes::group(&hashes, self.max_distance);
+        let alive: HashSet<&PathBuf> = self.groups.iter().flatten().map(|&i| &self.hashes[i].0).collect();
+        self.marked.retain(|p| alive.contains(p));
+    }
+}
+
+// ───────────────────────── 縮圖格版面 ─────────────────────────
+
+#[derive(Clone, Debug, PartialEq)]
+enum RowKind {
+    Header(String),
+    /// 這一列的格子：從 `start` 開始 `len` 格
+    Cells { start: usize, len: usize },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Row {
+    y: f32,
+    height: f32,
+    /// 這一列（標題列則是它那一組）的第一格；依格子編號找列時用
+    first: usize,
+    kind: RowKind,
+}
+
+/// 縮圖格的版面：一般是固定大小的格子一列列排；依日期分組時每組前面多一列標題，每組從新的一列開始。
+/// 座標都是捲動內容的座標（左上角是 0,0）。
+#[derive(Clone, Debug, Default)]
+pub struct GridLayout {
+    cell: Vec2,
+    rows: Vec<Row>,
+    total: usize,
+}
+
+impl GridLayout {
+    /// `blocks` 是（起始格, 標題）；第一組之前的格子（子資料夾）不加標題。
+    pub fn new(total: usize, cols: usize, cell: Vec2, blocks: &[(usize, String)]) -> Self {
+        let cols = cols.max(1);
+        let mut rows = Vec::new();
+        let mut y = 0.0;
+        let mut starts: Vec<(usize, Option<&str>)> = Vec::new();
+        if blocks.first().is_none_or(|b| b.0 > 0) {
+            starts.push((0, None));
+        }
+        starts.extend(blocks.iter().map(|(i, label)| (*i, Some(label.as_str()))));
+        for (n, &(start, label)) in starts.iter().enumerate() {
+            let end = starts.get(n + 1).map_or(total, |s| s.0).min(total);
+            if let Some(label) = label {
+                rows.push(Row { y, height: HEADER_HEIGHT, first: start, kind: RowKind::Header(label.to_owned()) });
+                y += HEADER_HEIGHT;
+            }
+            let mut i = start;
+            while i < end {
+                let len = cols.min(end - i);
+                rows.push(Row { y, height: cell.y, first: i, kind: RowKind::Cells { start: i, len } });
+                y += cell.y;
+                i += len;
+            }
+        }
+        Self { cell, rows, total }
+    }
+
+    pub fn height(&self) -> f32 {
+        self.rows.last().map_or(0.0, |r| r.y + r.height)
+    }
+
+    /// 格子所在的列號。
+    fn row_of(&self, index: usize) -> Option<usize> {
+        // 最後一個 first <= index 的列；標題列的 first 和它下面第一列相同，所以會落在格子列上
+        let pos = self.rows.partition_point(|r| r.first <= index).checked_sub(1)?;
+        match self.rows[pos].kind {
+            RowKind::Cells { start, len } if (start..start + len).contains(&index) => Some(pos),
+            _ => None,
+        }
+    }
+
+    pub fn cell_rect(&self, index: usize) -> Option<Rect> {
+        let row = &self.rows[self.row_of(index)?];
+        let RowKind::Cells { start, .. } = row.kind else { return None };
+        Some(Rect::from_min_size(pos2((index - start) as f32 * self.cell.x, row.y), self.cell))
+    }
+
+    /// 和 [y0, y1] 重疊的列。
+    fn rows_between(&self, y0: f32, y1: f32) -> std::ops::Range<usize> {
+        let first = self.rows.partition_point(|r| r.y + r.height <= y0);
+        let last = self.rows.partition_point(|r| r.y < y1);
+        first..last.max(first)
+    }
+
+    pub fn hit(&self, p: Pos2) -> Option<usize> {
+        let row = self.rows.get(self.rows_between(p.y, p.y + 0.001).start)?;
+        let RowKind::Cells { start, len } = row.kind else { return None };
+        if p.x < 0.0 || p.y < row.y {
+            return None;
+        }
+        let col = (p.x / self.cell.x) as usize;
+        (col < len).then_some(start + col)
+    }
+
+    /// 框選矩形（兩個對角點）碰到哪些格子。
+    pub fn marquee(&self, a: Pos2, b: Pos2) -> BTreeSet<usize> {
+        let rect = Rect::from_two_pos(a, b);
+        let mut hits = BTreeSet::new();
+        if rect.max.x < 0.0 || rect.max.y < 0.0 {
+            return hits;
+        }
+        let col0 = (rect.min.x.max(0.0) / self.cell.x).floor() as usize;
+        let col1 = (rect.max.x / self.cell.x).floor() as usize;
+        for row in &self.rows[self.rows_between(rect.min.y.max(0.0), rect.max.y.max(0.0) + 0.001)] {
+            if let RowKind::Cells { start, len } = row.kind {
+                for col in col0..=col1.min(len - 1) {
+                    hits.insert(start + col);
+                }
+            }
+        }
+        hits
+    }
+
+    /// 上下移動 `rows` 列（負的往上），盡量保持在同一欄。
+    pub fn step_rows(&self, index: usize, rows: isize) -> usize {
+        let Some(mut r) = self.row_of(index) else { return index };
+        let RowKind::Cells { start, .. } = self.rows[r].kind else { return index };
+        let col = index - start;
+        let mut left = rows.unsigned_abs();
+        while left > 0 {
+            let next = if rows < 0 { r.checked_sub(1) } else { Some(r + 1).filter(|&n| n < self.rows.len()) };
+            let Some(next) = next else { break };
+            r = next;
+            if matches!(self.rows[r].kind, RowKind::Cells { .. }) {
+                left -= 1;
+            }
+        }
+        match self.rows[r].kind {
+            RowKind::Cells { start, len } => start + col.min(len - 1),
+            // 停在最上面的標題列，就到第一格
+            RowKind::Header(_) => (0..self.rows.len())
+                .find_map(|i| match self.rows[i].kind {
+                    RowKind::Cells { start, .. } => Some(start),
+                    _ => None,
+                })
+                .unwrap_or(index),
+        }
+        .min(self.total.saturating_sub(1))
+    }
+}
+
+/// 依日期把排好的檔案切成組：（起始格, 標題）。
+fn date_blocks(files: &[FileEntry], key: SortKey, base: usize) -> Vec<(usize, String)> {
+    const WEEKDAYS: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut last_day = None;
+    for (i, f) in files.iter().enumerate() {
+        let day = f.date_key(key).div_euclid(86_400);
+        if last_day != Some(day) {
+            last_day = Some(day);
+            out.push((base + i, String::new()));
+        }
+    }
+    // 補上每組的日期與張數
+    for n in 0..out.len() {
+        let start = out[n].0 - base;
+        let end = out.get(n + 1).map_or(files.len(), |b| b.0 - base);
+        let label = chrono::DateTime::from_timestamp(files[start].date_key(key), 0)
+            .map(|t| {
+                let date = t.naive_utc().date();
+                use chrono::Datelike;
+                format!("{}（星期{}）", date.format("%Y-%m-%d"), WEEKDAYS[date.weekday().num_days_from_monday() as usize])
+            })
+            .unwrap_or_default();
+        out[n].1 = format!("{label}　{} 張", end - start);
+    }
+    out
+}
+
 pub struct App {
+    ctx: egui::Context,
     catalog: Arc<Catalog>,
     loader: Loader,
     mode: Mode,
@@ -145,6 +402,26 @@ pub struct App {
     confirm_delete: Option<Vec<PathBuf>>,
     status: String,
     last_title: String,
+
+    /// 依日期分組顯示（排序是修改日期或拍攝日期時才有作用）
+    group_by_date: bool,
+    layout: GridLayout,
+    /// 可復原的操作，最後一個是最新的；附帶當時的評等，還原刪除時補回去
+    undo: Vec<(Undo, Vec<(PathBuf, u8)>)>,
+    /// 「複製／移動到」對話框
+    transfer: Option<(Transfer, Vec<PathBuf>, String)>,
+    recent_dests: Vec<PathBuf>,
+    rename: Option<RenameDialog>,
+    dupes: Option<DupesWindow>,
+    /// 從縮圖格拖出來、準備丟到資料夾的檔案
+    drag_files: Option<Vec<PathBuf>>,
+    drop_target: Option<PathBuf>,
+    /// 監看目前資料夾：外部新增、刪除、修改檔案時自動重新整理
+    watcher: Option<notify::RecommendedWatcher>,
+    watch_rx: Option<Receiver<()>>,
+    watch_dirty: Option<Instant>,
+    /// 上一格 V 鍵是不是按著（偵測 Ctrl+V 剛按下的那一格）
+    paste_down: bool,
 }
 
 // ───────────────────────── 純函式 ─────────────────────────
@@ -185,27 +462,6 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// 框選矩形（兩個對角點，縮圖格的內容座標）碰到哪些格子。
-pub fn marquee_hits(a: Pos2, b: Pos2, cell: Vec2, cols: usize, total: usize) -> BTreeSet<usize> {
-    let rect = Rect::from_two_pos(a, b);
-    let mut hits = BTreeSet::new();
-    if cols == 0 || total == 0 || rect.max.x < 0.0 || rect.max.y < 0.0 {
-        return hits;
-    }
-    let index = |v: f32, size: f32| (v.max(0.0) / size).floor() as usize;
-    let (col0, col1) = (index(rect.min.x, cell.x), index(rect.max.x, cell.x).min(cols - 1));
-    let (row0, row1) = (index(rect.min.y, cell.y), index(rect.max.y, cell.y).min((total - 1) / cols));
-    for row in row0..=row1 {
-        for col in col0..=col1 {
-            let i = row * cols + col;
-            if i < total {
-                hits.insert(i);
-            }
-        }
-    }
-    hits
-}
-
 fn extension_lower(path: &Path) -> String {
     path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
@@ -218,6 +474,7 @@ pub fn sort_filter(all: &[FileEntry], key: SortKey, desc: bool, min_rating: u8) 
         match key {
             SortKey::Name => by_name(),
             SortKey::Date => a.mtime.cmp(&b.mtime).then_with(by_name),
+            SortKey::Taken => a.date_key(key).cmp(&b.date_key(key)).then_with(by_name),
             SortKey::Size => a.size.cmp(&b.size).then_with(by_name),
             SortKey::Type => extension_lower(&a.path).cmp(&extension_lower(&b.path)).then_with(by_name),
         }
@@ -396,6 +653,13 @@ fn fit_rect(area: Rect, size: Vec2) -> Rect {
     Rect::from_center_size(area.center(), size * scale)
 }
 
+/// 資料夾樹上的拖放狀態：拖著檔案經過哪個資料夾，那個資料夾就是放下的目標。
+struct TreeDrop<'a> {
+    active: bool,
+    pointer: Option<Pos2>,
+    target: &'a mut Option<PathBuf>,
+}
+
 fn tree_node(
     ui: &mut egui::Ui,
     path: &Path,
@@ -403,6 +667,7 @@ fn tree_node(
     current: &Path,
     cache: &mut HashMap<PathBuf, Vec<PathBuf>>,
     nav: &mut Option<PathBuf>,
+    drop: &mut TreeDrop<'_>,
 ) {
     let text = if current == path {
         RichText::new(label).strong().color(Color32::from_rgb(120, 190, 255))
@@ -417,12 +682,31 @@ fn tree_node(
             let children = cache.entry(path.to_path_buf()).or_insert_with(|| list_subdirs(path)).clone();
             for child in children {
                 let name = child.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                tree_node(ui, &child, &name, current, cache, nav);
+                tree_node(ui, &child, &name, current, cache, nav, drop);
             }
         });
-    if response.header_response.clicked() {
+    let header = &response.header_response;
+    if drop.active && drop.pointer.is_some_and(|p| header.rect.contains(p)) {
+        *drop.target = Some(path.to_path_buf());
+        ui.painter().rect_stroke(header.rect.expand(1.0), 3.0, egui::Stroke::new(2.0_f32, Color32::from_rgb(90, 200, 120)), egui::StrokeKind::Outside);
+    }
+    if header.clicked() {
         *nav = Some(path.to_path_buf());
     }
+}
+
+/// 按鍵現在是不是按著（用於 egui 收不到事件的 Ctrl+V）。
+#[cfg(windows)]
+fn key_down(vk: i32) -> bool {
+    extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+    }
+    unsafe { GetAsyncKeyState(vk) as u16 & 0x8000 != 0 }
+}
+
+#[cfg(not(windows))]
+fn key_down(_: i32) -> bool {
+    false
 }
 
 // ───────────────────────── App ─────────────────────────
@@ -439,6 +723,7 @@ impl App {
             .clamp(*THUMB_RANGE.start(), *THUMB_RANGE.end());
 
         let mut app = Self {
+            ctx: cc.egui_ctx.clone(),
             loader: Loader::new(cc.egui_ctx.clone(), catalog.clone()),
             catalog,
             mode: Mode::Manage,
@@ -481,9 +766,33 @@ impl App {
             confirm_delete: None,
             status: String::new(),
             last_title: String::new(),
+            group_by_date: false,
+            layout: GridLayout::default(),
+            undo: Vec::new(),
+            transfer: None,
+            recent_dests: Vec::new(),
+            rename: None,
+            dupes: None,
+            drag_files: None,
+            drop_target: None,
+            watcher: None,
+            watch_rx: None,
+            watch_dirty: None,
+            paste_down: false,
         };
+        app.sort = SortKey::ALL.into_iter().find(|k| app.catalog.get_config("sort").as_deref() == Some(k.config())).unwrap_or(SortKey::Name);
+        app.sort_desc = app.catalog.get_config("sort_desc").as_deref() == Some("1");
+        app.group_by_date = app.catalog.get_config("group_by_date").as_deref() == Some("1");
+        app.recent_dests = app
+            .catalog
+            .get_config("recent_dests")
+            .map(|v| v.lines().map(PathBuf::from).filter(|p| p.is_dir()).collect())
+            .unwrap_or_default();
+        // 上次留下的復原備份已經用不到了
+        let _ = std::fs::remove_dir_all(fileops::backup_dir());
 
         match start {
+            Some(path) if archive::is_archive(&path) => app.load_dir(&path),
             Some(path) if path.is_file() => app.open_file(&cc.egui_ctx, &path),
             Some(path) if path.is_dir() => app.load_dir(&path),
             _ => {
@@ -496,18 +805,22 @@ impl App {
 
     // ── 資料夾 ──
 
-    fn load_dir(&mut self, dir: &Path) {
+    /// 讀資料夾（或壓縮檔）內容：（子資料夾與壓縮檔, 影像檔）。
+    fn read_listing(&self, dir: &Path) -> Result<(Vec<PathBuf>, Vec<FileEntry>), String> {
         let mut subdirs = Vec::new();
         let mut files = Vec::new();
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(e) => {
-                self.status = format!("無法開啟 {}：{e}", dir.display());
-                self.path_edit = self.dir.to_string_lossy().into_owned();
-                return;
+        if archive::is_archive(dir) {
+            let entries = archive::list(dir).map_err(|e| format!("{e:#}"))?;
+            let mtime = std::fs::metadata(dir).map(|m| mtime_secs(&m)).unwrap_or(0);
+            for entry in entries {
+                let path = entry.inner.split('/').fold(dir.to_path_buf(), |p, part| p.join(part));
+                files.push(FileEntry { path, name: entry.inner, size: entry.size, mtime, rating: 0, taken: None });
             }
-        };
+            return Ok((subdirs, files));
+        }
+        let entries = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
         let ratings = self.catalog.ratings(dir);
+        let taken = self.catalog.taken_map(dir);
         for entry in entries.flatten() {
             let Ok(md) = entry.metadata() else { continue };
             let path = entry.path();
@@ -515,13 +828,44 @@ impl App {
                 if !is_hidden(&md) {
                     subdirs.push(path);
                 }
+            } else if archive::EXTENSIONS.contains(&extension_lower(&path).as_str()) {
+                subdirs.push(path);
             } else if decode::is_supported(&path) {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                let rating = ratings.get(&name.to_lowercase()).copied().unwrap_or(0);
-                files.push(FileEntry { path, name, size: md.len(), mtime: mtime_secs(&md), rating });
+                let key = name.to_lowercase();
+                let rating = ratings.get(&key).copied().unwrap_or(0);
+                let (size, mtime) = (md.len(), mtime_secs(&md));
+                let taken = taken.get(&key).filter(|t| t.size == size && t.mtime == mtime).and_then(|t| t.value);
+                files.push(FileEntry { path, name, size, mtime, rating, taken });
             }
         }
         subdirs.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+        Ok((subdirs, files))
+    }
+
+    /// 目前看的是不是壓縮檔裡面（唯讀）。
+    fn in_archive(&self) -> bool {
+        archive::is_archive(&self.dir)
+    }
+
+    /// 壓縮檔內不能改檔案；是的話在狀態列說明並回傳 true。
+    fn refuse_in_archive(&mut self) -> bool {
+        let inside = self.in_archive();
+        if inside {
+            self.status = "壓縮檔內的檔案是唯讀的，只能檢視、複製出來".to_owned();
+        }
+        inside
+    }
+
+    fn load_dir(&mut self, dir: &Path) {
+        let (subdirs, files) = match self.read_listing(dir) {
+            Ok(listing) => listing,
+            Err(e) => {
+                self.status = format!("無法開啟 {}：{e}", dir.display());
+                self.path_edit = self.dir.to_string_lossy().into_owned();
+                return;
+            }
+        };
 
         // 一般的切換資料夾才記進瀏覽紀錄；上一頁／下一頁本身由 go_history 處理
         if !self.history_nav && !self.dir.as_os_str().is_empty() && self.dir != dir {
@@ -532,6 +876,7 @@ impl App {
         self.path_edit = dir.to_string_lossy().into_owned();
         self.subdirs = subdirs;
         self.all_files = files;
+        self.fill_taken();
         self.files = sort_filter(&self.all_files, self.sort, self.sort_desc, self.min_rating);
         self.select_one(None);
         self.marquee = None;
@@ -543,7 +888,149 @@ impl App {
         // 不管評等篩選，全部都建，之後取消篩選才不必現解
         self.loader.set_background(sort_filter(&self.all_files, self.sort, self.sort_desc, 0).into_iter().map(|f| f.path).collect());
         self.status.clear();
-        self.catalog.set_config("last_dir", &self.path_edit);
+        self.watch_current();
+        if !self.in_archive() {
+            self.catalog.set_config("last_dir", &self.path_edit);
+        }
+    }
+
+    /// 依拍攝日期排序或分組時，補讀還沒有快取的拍攝時間（多執行緒一起讀，只讀檔頭）。
+    fn fill_taken(&mut self) {
+        if self.sort != SortKey::Taken {
+            return;
+        }
+        let missing: Vec<usize> = (0..self.all_files.len()).filter(|&i| self.all_files[i].taken.is_none()).collect();
+        if missing.is_empty() {
+            return;
+        }
+        let catalog = &self.catalog;
+        let files = &self.all_files;
+        let found = std::sync::Mutex::new(Vec::new());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| loop {
+                    let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&i) = missing.get(n) else { return };
+                    let f = &files[i];
+                    let taken = match loader::fingerprint(&f.path) {
+                        Ok((size, mtime)) => loader::record_taken(catalog, &f.path, size, mtime),
+                        Err(_) => None,
+                    };
+                    found.lock().unwrap().push((i, taken));
+                });
+            }
+        });
+        for (i, taken) in found.into_inner().unwrap() {
+            self.all_files[i].taken = taken;
+        }
+    }
+
+    /// 重新讀目前的資料夾，但保留選取、捲動位置、檢視中的那張與還能用的縮圖（自動更新、檔案操作之後用）。
+    fn refresh_dir(&mut self, ctx: &egui::Context) {
+        let Ok((subdirs, files)) = self.read_listing(&self.dir.clone()) else {
+            // 資料夾本身不見了：退回上一層還在的資料夾
+            if let Some(parent) = self.dir.ancestors().skip(1).find(|p| p.is_dir()).map(Path::to_path_buf) {
+                if self.mode == Mode::View {
+                    self.leave_view(ctx);
+                }
+                self.load_dir(&parent);
+            }
+            return;
+        };
+        let keep_sel = self.sel.and_then(|i| self.path_at(i));
+        let keep_picked: Vec<PathBuf> = self.picked.iter().filter_map(|&i| self.path_at(i)).collect();
+        let viewing = (self.mode == Mode::View).then(|| self.files.get(self.view_idx).map(|f| f.path.clone())).flatten();
+        let old: HashMap<PathBuf, (u64, i64)> = self.all_files.iter().map(|f| (f.path.clone(), (f.size, f.mtime))).collect();
+
+        self.subdirs = subdirs;
+        self.all_files = files;
+        self.fill_taken();
+        self.files = sort_filter(&self.all_files, self.sort, self.sort_desc, self.min_rating);
+        let changed: HashSet<PathBuf> = old
+            .iter()
+            .filter(|(path, fp)| !self.all_files.iter().any(|f| &f.path == *path && (f.size, f.mtime) == **fp))
+            .map(|(p, _)| p.clone())
+            .collect();
+        // 內容變了或沒了的縮圖丟掉；還在排隊的佔位也丟掉，等一下會重新排入
+        self.thumbs.retain(|path, slot| !changed.contains(path) && slot.tex.is_some());
+        self.fulls.retain(|path, _| !changed.contains(path));
+        self.info_cache = None;
+        self.loader.next_generation();
+        self.loader.set_background(sort_filter(&self.all_files, self.sort, self.sort_desc, 0).into_iter().map(|f| f.path).collect());
+
+        let index_of = |app: &Self, p: &Path| -> Option<usize> {
+            app.subdirs.iter().position(|d| d == p).or_else(|| app.files.iter().position(|f| f.path == p).map(|i| i + app.subdirs.len()))
+        };
+        self.picked = keep_picked.iter().filter_map(|p| index_of(self, p)).collect();
+        self.sel = keep_sel.as_deref().and_then(|p| index_of(self, p)).or_else(|| self.picked.first().copied());
+
+        if self.mode == Mode::View {
+            match viewing.and_then(|p| self.files.iter().position(|f| f.path == p)) {
+                Some(idx) => {
+                    self.view_idx = idx;
+                    self.refresh_read_ahead(ctx);
+                }
+                // 正在看的那張被刪掉或改名了：停在原本的位置
+                None if !self.files.is_empty() => self.show_image(ctx, self.view_idx),
+                None => self.leave_view(ctx),
+            }
+        }
+    }
+
+    /// 格子索引對應的路徑（子資料夾或檔案）。
+    fn path_at(&self, index: usize) -> Option<PathBuf> {
+        match self.subdirs.get(index) {
+            Some(dir) => Some(dir.clone()),
+            None => self.files.get(index - self.subdirs.len()).map(|f| f.path.clone()),
+        }
+    }
+
+    /// 開始監看目前的資料夾（壓縮檔內不監看）。
+    fn watch_current(&mut self) {
+        self.watcher = None;
+        self.watch_rx = None;
+        self.watch_dirty = None;
+        if self.in_archive() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = self.ctx.clone();
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            // 只是讀取檔案（例如我們自己在解碼）不算變動
+            if event.is_ok_and(|e| !matches!(e.kind, notify::EventKind::Access(_))) {
+                let _ = tx.send(());
+                ctx.request_repaint();
+            }
+        });
+        if let Ok(mut watcher) = watcher {
+            use notify::Watcher;
+            if watcher.watch(&self.dir, notify::RecursiveMode::NonRecursive).is_ok() {
+                self.watcher = Some(watcher);
+                self.watch_rx = Some(rx);
+            }
+        }
+    }
+
+    /// 收監看事件；連續的變動等安靜下來 400ms 才重新整理一次。
+    fn poll_watcher(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.watch_rx {
+            if rx.try_iter().count() > 0 {
+                self.watch_dirty = Some(Instant::now());
+            }
+        }
+        let Some(since) = self.watch_dirty else { return };
+        // 對話框開著、正在拖曳時先不動，免得選取的東西換位置
+        let busy = self.modal_open() || self.marquee.is_some() || self.drag_files.is_some();
+        let quiet = Duration::from_millis(400);
+        if since.elapsed() >= quiet && !busy {
+            self.watch_dirty = None;
+            self.tree_children.clear();
+            self.refresh_dir(ctx);
+        } else {
+            ctx.request_repaint_after(quiet);
+        }
     }
 
     /// 上一頁（back = true）或下一頁。已不存在的資料夾會略過，繼續往更早的紀錄找。
@@ -570,6 +1057,7 @@ impl App {
     }
 
     fn resort(&mut self) {
+        self.fill_taken();
         let base = self.subdirs.len();
         let keep = self.selected_file().map(|f| f.path.clone());
         let keep_picked = self.picked_files();
@@ -620,9 +1108,11 @@ impl App {
     // ── 檢視 ──
 
     fn open_file(&mut self, ctx: &egui::Context, path: &Path) {
-        if let Some(parent) = path.parent() {
+        // 壓縮檔內的圖：資料夾是壓縮檔本身
+        let parent = archive::member(path).map(|(a, _)| a).or_else(|| path.parent().map(Path::to_path_buf));
+        if let Some(parent) = parent {
             if parent != self.dir {
-                self.load_dir(parent);
+                self.load_dir(&parent);
             }
         }
         // 開檔時不受評等篩選影響
@@ -703,6 +1193,46 @@ impl App {
     }
 
     /// 目前這張在畫面方向下的像素尺寸（全圖解完才有）。
+    /// 把畫面上的旋轉存回檔案（JPEG 只改 EXIF 方向，無失真）。
+    fn save_rotation(&mut self, ctx: &egui::Context) {
+        if self.refuse_in_archive() {
+            return;
+        }
+        let Some(file) = self.files.get(self.view_idx).cloned() else { return };
+        if self.rotation == 0 {
+            self.status = "還沒有旋轉，先按 R 或 L 轉到想要的方向".to_owned();
+            return;
+        }
+        let backup = match fileops::make_backup(&file.path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.status = format!("{e:#}");
+                return;
+            }
+        };
+        match decode::rotate_file(&file.path, self.rotation) {
+            Ok(()) => {
+                self.push_undo(Undo::Replaced { path: file.path.clone(), backup });
+                self.rotation = 0;
+                self.crop = CropState::default();
+                self.thumbs.remove(&file.path);
+                self.refresh_dir(ctx);
+                self.fulls.remove(&file.path);
+                self.refresh_read_ahead(ctx);
+                let how = if matches!(extension_lower(&file.path).as_str(), "jpg" | "jpeg" | "jpe" | "jfif") {
+                    "（只改 EXIF 方向，畫質不變）"
+                } else {
+                    ""
+                };
+                self.status = format!("已把旋轉存回 {}{how}，Ctrl+Z 可以復原", file.name);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&backup);
+                self.status = format!("存回失敗：{e:#}");
+            }
+        }
+    }
+
     fn view_size(&self) -> Option<(u32, u32)> {
         let file = self.files.get(self.view_idx)?;
         let Some(FullSlot::Ready { orig, .. }) = self.fulls.get(&file.path) else {
@@ -712,6 +1242,9 @@ impl App {
     }
 
     fn apply_crop(&mut self, ctx: &egui::Context) {
+        if self.refuse_in_archive() {
+            return;
+        }
         let (Some(file), Some(size)) = (self.files.get(self.view_idx).cloned(), self.view_size()) else {
             return;
         };
@@ -723,8 +1256,8 @@ impl App {
         match decode::crop_to_file(&file.path, self.rotation, x, y, w, h) {
             Ok(new_path) => {
                 self.crop = CropState::default();
-                let dir = self.dir.clone();
-                self.load_dir(&dir);
+                self.push_undo(Undo::Created(vec![new_path.clone()]));
+                self.refresh_dir(ctx);
                 self.open_file(ctx, &new_path);
                 let name = new_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.status = format!("已另存為 {name}（{w} × {h}），原檔未更動");
@@ -745,6 +1278,9 @@ impl App {
     // ── 操作 ──
 
     fn set_rating(&mut self, rating: u8) {
+        if self.refuse_in_archive() {
+            return;
+        }
         // 管理模式下多選的檔案一起改
         let paths = match self.mode {
             Mode::View => self.current_file().map(|f| f.path.clone()).into_iter().collect(),
@@ -765,6 +1301,10 @@ impl App {
 
     /// 管理模式的多選刪除：一次送進資源回收筒，清單也只整理一次。
     fn delete_many(&mut self, paths: Vec<PathBuf>) {
+        if self.refuse_in_archive() {
+            return;
+        }
+        let ratings = self.ratings_of(&paths);
         if let Err(e) = trash::delete_all(&paths) {
             // 可能只刪了一部分，重讀資料夾才知道還剩哪些
             let dir = self.dir.clone();
@@ -781,16 +1321,22 @@ impl App {
             self.thumbs.remove(path);
             self.fulls.remove(path);
         }
-        self.status = format!("已將 {} 個檔案移到資源回收筒", paths.len());
+        self.status = format!("已將 {} 個檔案移到資源回收筒，Ctrl+Z 可以復原", paths.len());
+        self.undo_push_with(Undo::Trashed(paths.clone()), ratings);
         let next = self.files.len().checked_sub(1).map(|last| self.subdirs.len() + first.min(last));
         self.select_one(next);
     }
 
     fn delete_confirmed(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.refuse_in_archive() {
+            return;
+        }
+        let ratings = self.ratings_of(std::slice::from_ref(&path));
         if let Err(e) = trash::delete(&path) {
             self.status = format!("刪除失敗：{e}");
             return;
         }
+        self.undo_push_with(Undo::Trashed(vec![path.clone()]), ratings);
         let _ = self.catalog.remove(&path);
         let was_view = self.mode == Mode::View;
         let index = self.files.iter().position(|f| f.path == path).unwrap_or(0);
@@ -798,7 +1344,7 @@ impl App {
         self.files.retain(|f| f.path != path);
         self.thumbs.remove(&path);
         self.fulls.remove(&path);
-        self.status = format!("已移到資源回收筒：{}", path.display());
+        self.status = format!("已移到資源回收筒：{}（Ctrl+Z 可以復原）", path.display());
 
         if self.files.is_empty() {
             self.select_one(None);
@@ -810,6 +1356,302 @@ impl App {
         } else {
             self.select_one(Some(self.subdirs.len() + index.min(self.files.len() - 1)));
         }
+    }
+
+    // ── 檔案操作與復原 ──
+
+    fn ratings_of(&self, paths: &[PathBuf]) -> Vec<(PathBuf, u8)> {
+        self.all_files.iter().filter(|f| f.rating > 0 && paths.contains(&f.path)).map(|f| (f.path.clone(), f.rating)).collect()
+    }
+
+    fn push_undo(&mut self, op: Undo) {
+        self.undo_push_with(op, Vec::new());
+    }
+
+    fn undo_push_with(&mut self, op: Undo, ratings: Vec<(PathBuf, u8)>) {
+        self.undo.push((op, ratings));
+        if self.undo.len() > MAX_UNDO {
+            let (old, _) = self.undo.remove(0);
+            old.discard();
+        }
+    }
+
+    /// Ctrl+Z：復原上一個檔案操作。
+    fn undo_last(&mut self, ctx: &egui::Context) {
+        let Some((op, ratings)) = self.undo.pop() else {
+            self.status = "沒有可以復原的操作".to_owned();
+            return;
+        };
+        let what = op.describe();
+        let moved = if let Undo::Moved(list) = &op { list.clone() } else { Vec::new() };
+        match op.revert() {
+            Ok(_) => {
+                // 評等與縮圖跟著搬回去；刪除前的評等補回來
+                for (from, to) in &moved {
+                    let _ = self.catalog.rename(to, from);
+                }
+                for (path, rating) in &ratings {
+                    let _ = self.catalog.set_rating(path, *rating);
+                }
+                self.status = format!("已復原：{what}");
+            }
+            Err(e) => self.status = format!("無法復原「{what}」：{e:#}"),
+        }
+        self.tree_children.clear();
+        self.refresh_dir(ctx);
+    }
+
+    /// 管理模式是選取的檔案，檢視模式是正在看的那張。
+    fn target_files(&self) -> Vec<PathBuf> {
+        match self.mode {
+            Mode::View => self.files.get(self.view_idx).map(|f| f.path.clone()).into_iter().collect(),
+            Mode::Manage => self.picked_files(),
+        }
+    }
+
+    fn open_transfer(&mut self, mode: Transfer) {
+        let paths = self.target_files();
+        if paths.is_empty() {
+            self.status = "請先選取檔案".to_owned();
+            return;
+        }
+        if mode == Transfer::Move && self.refuse_in_archive() {
+            return;
+        }
+        self.transfer = Some((mode, paths, String::new()));
+    }
+
+    /// 把檔案複製或移動到 `dest`。
+    fn run_transfer(&mut self, ctx: &egui::Context, mode: Transfer, paths: Vec<PathBuf>, dest: PathBuf) {
+        if !dest.is_dir() {
+            self.status = format!("找不到資料夾 {}", dest.display());
+            return;
+        }
+        if mode == Transfer::Move && self.refuse_in_archive() {
+            return;
+        }
+        let (done, errors) = fileops::transfer(&paths, &dest, mode, &archive::read);
+        for (from, to) in &done {
+            match mode {
+                Transfer::Move => {
+                    let _ = self.catalog.rename(from, to);
+                }
+                Transfer::Copy => {
+                    if let Some(f) = self.all_files.iter().find(|f| &f.path == from && f.rating > 0) {
+                        let _ = self.catalog.set_rating(to, f.rating);
+                    }
+                }
+            }
+        }
+        // 最近用過的目的地排到最前面
+        self.recent_dests.retain(|d| !fileops::same_path(d, &dest));
+        self.recent_dests.insert(0, dest.clone());
+        self.recent_dests.truncate(MAX_RECENT);
+        let joined: Vec<String> = self.recent_dests.iter().map(|d| d.to_string_lossy().into_owned()).collect();
+        self.catalog.set_config("recent_dests", &joined.join("\n"));
+
+        let count = done.len();
+        if !done.is_empty() {
+            self.push_undo(match mode {
+                Transfer::Move => Undo::Moved(done),
+                Transfer::Copy => Undo::Created(done.into_iter().map(|(_, to)| to).collect()),
+            });
+        }
+        self.status = if errors.is_empty() {
+            format!("已{} {count} 個檔案到 {}", mode.verb(), dest.display())
+        } else {
+            format!("{}了 {count} 個，{} 個失敗：{}", mode.verb(), errors.len(), errors.join("；"))
+        };
+        if mode == Transfer::Move && self.mode == Mode::View && count > 0 {
+            // 正在看的那張搬走了，留在檢視模式看下一張
+            self.refresh_dir(ctx);
+        } else {
+            self.tree_children.clear();
+            self.refresh_dir(ctx);
+        }
+    }
+
+    fn open_rename(&mut self) {
+        if self.refuse_in_archive() {
+            return;
+        }
+        let paths = self.target_files();
+        let text = match paths.as_slice() {
+            [] => {
+                self.status = "請先選取檔案".to_owned();
+                return;
+            }
+            [one] => fileops::file_name(one),
+            _ => self.catalog.get_config("rename_template").unwrap_or_else(|| "{name}_{n}".to_owned()),
+        };
+        self.rename = Some(RenameDialog { paths, text, start: 1, digits: 3, focus: true });
+    }
+
+    /// 依改名對話框的內容算出計畫（單一檔案就是直接改成輸入的檔名）。
+    fn rename_plan(&self, dialog: &RenameDialog) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+        if let [one] = dialog.paths.as_slice() {
+            let name = dialog.text.trim();
+            fileops::check_name(name)?;
+            let dest = one.with_file_name(name);
+            if dest == *one {
+                return Ok(Vec::new());
+            }
+            anyhow::ensure!(!dest.exists() || fileops::same_path(&dest, one), "「{name}」已經存在");
+            return Ok(vec![(one.clone(), dest)]);
+        }
+        let inputs: Vec<fileops::RenameInput> = dialog
+            .paths
+            .iter()
+            .map(|path| {
+                let entry = self.all_files.iter().find(|f| &f.path == path);
+                let secs = entry.map_or(0, |f| f.taken.unwrap_or_else(|| loader::local_secs(f.mtime)));
+                let secs = if entry.is_some_and(|f| f.taken.is_some()) {
+                    secs
+                } else {
+                    meta::taken_time(path).map(loader::naive_secs).unwrap_or(secs)
+                };
+                let time = chrono::DateTime::from_timestamp(secs, 0).map(|t| t.naive_utc()).unwrap_or_default();
+                fileops::RenameInput { path: path.clone(), time }
+            })
+            .collect();
+        fileops::plan_rename(&inputs, &dialog.text, dialog.start, dialog.digits)
+    }
+
+    fn run_rename(&mut self, ctx: &egui::Context, plan: Vec<(PathBuf, PathBuf)>) {
+        if plan.is_empty() {
+            return;
+        }
+        match fileops::apply_moves(&plan) {
+            Ok(()) => {
+                for (from, to) in &plan {
+                    let _ = self.catalog.rename(from, to);
+                }
+                self.status = format!("已改名 {} 個檔案，Ctrl+Z 可以復原", plan.len());
+                let renamed: HashMap<PathBuf, PathBuf> = plan.iter().cloned().collect();
+                // 選取跟著新檔名走
+                let picked: Vec<PathBuf> = self.picked.iter().filter_map(|&i| self.path_at(i)).map(|p| renamed.get(&p).cloned().unwrap_or(p)).collect();
+                let viewing = self.files.get(self.view_idx).map(|f| renamed.get(&f.path).cloned().unwrap_or_else(|| f.path.clone()));
+                self.push_undo(Undo::Moved(plan));
+                self.refresh_dir(ctx);
+                let index_of = |app: &Self, p: &PathBuf| app.files.iter().position(|f| &f.path == p);
+                self.picked = picked.iter().filter_map(|p| index_of(self, p)).map(|i| i + self.subdirs.len()).collect();
+                self.sel = self.picked.first().copied();
+                if self.mode == Mode::View {
+                    if let Some(idx) = viewing.and_then(|p| index_of(self, &p)) {
+                        self.show_image(ctx, idx);
+                    }
+                }
+                self.scroll_to_sel = true;
+            }
+            Err(e) => {
+                self.status = format!("改名失敗：{e:#}");
+                self.refresh_dir(ctx);
+            }
+        }
+    }
+
+    // ── 剪貼簿 ──
+
+    /// Ctrl+C：管理模式複製選取的檔案（可以貼到檔案總管）；檢視模式複製影像本身（照畫面上的方向）。
+    fn copy_to_clipboard(&mut self) {
+        let result = match self.mode {
+            Mode::Manage => {
+                let paths = self.picked_files();
+                if paths.is_empty() {
+                    return;
+                }
+                if self.in_archive() {
+                    self.status = "壓縮檔內的檔案請用「複製到…」解出來".to_owned();
+                    return;
+                }
+                crate::clipboard::set_files(&paths).map(|_| format!("已複製 {} 個檔案", paths.len()))
+            }
+            Mode::View => {
+                let Some(file) = self.files.get(self.view_idx).cloned() else { return };
+                decode::decode(&file.path).and_then(|img| {
+                    let img = match self.rotation % 4 {
+                        1 => img.rotate90(),
+                        2 => img.rotate180(),
+                        3 => img.rotate270(),
+                        _ => img,
+                    };
+                    crate::clipboard::set_image(&img).map(|_| format!("已複製影像（{} × {}）", img.width(), img.height()))
+                })
+            }
+        };
+        self.status = match result {
+            Ok(msg) => msg,
+            Err(e) => format!("複製失敗：{e:#}"),
+        };
+    }
+
+    /// Ctrl+V：剪貼簿裡是檔案就複製進目前的資料夾；是影像（例如截圖）就存成 PNG。
+    fn paste_from_clipboard(&mut self, ctx: &egui::Context) {
+        if self.refuse_in_archive() {
+            return;
+        }
+        match crate::clipboard::get() {
+            Ok(crate::clipboard::Content::Files(paths)) => {
+                let dir = self.dir.clone();
+                let (done, errors) = fileops::transfer(&paths, &dir, Transfer::Copy, &|_| None);
+                let created: Vec<PathBuf> = done.into_iter().map(|(_, to)| to).collect();
+                self.status = if errors.is_empty() {
+                    format!("已貼上 {} 個檔案", created.len())
+                } else {
+                    format!("貼上 {} 個，{} 個失敗：{}", created.len(), errors.len(), errors.join("；"))
+                };
+                if !created.is_empty() {
+                    self.push_undo(Undo::Created(created.clone()));
+                }
+                self.refresh_dir(ctx);
+                self.select_paths(&created);
+            }
+            Ok(crate::clipboard::Content::Image(img)) => {
+                let name = format!("貼上_{}.png", chrono::Local::now().format("%Y%m%d_%H%M%S"));
+                let dest = fileops::unique_dest(&self.dir, &name, &HashSet::new());
+                match img.save(&dest) {
+                    Ok(()) => {
+                        self.push_undo(Undo::Created(vec![dest.clone()]));
+                        self.status = format!("已把剪貼簿的影像存成 {}", fileops::file_name(&dest));
+                        self.refresh_dir(ctx);
+                        self.select_paths(std::slice::from_ref(&dest));
+                    }
+                    Err(e) => self.status = format!("無法存檔：{e}"),
+                }
+            }
+            Ok(crate::clipboard::Content::Empty) => self.status = "剪貼簿裡沒有檔案或影像".to_owned(),
+            Err(e) => self.status = format!("讀不到剪貼簿：{e:#}"),
+        }
+    }
+
+    /// 選取這些檔案（例如剛貼上的），焦點放在第一個。
+    fn select_paths(&mut self, paths: &[PathBuf]) {
+        let base = self.subdirs.len();
+        self.picked = paths.iter().filter_map(|p| self.files.iter().position(|f| &f.path == p)).map(|i| i + base).collect();
+        self.sel = self.picked.first().copied();
+        self.scroll_to_sel = true;
+    }
+
+    fn open_dupes(&mut self) {
+        let paths: Vec<PathBuf> = self.all_files.iter().map(|f| f.path.clone()).collect();
+        if paths.len() < 2 {
+            self.status = "這個資料夾的影像不到兩張".to_owned();
+            return;
+        }
+        let scan = dupes::Scan::start(self.catalog.clone(), self.dir.clone(), paths, self.ctx.clone());
+        self.dupes = Some(DupesWindow {
+            scan: Some(scan),
+            hashes: Vec::new(),
+            max_distance: 4,
+            groups: Vec::new(),
+            marked: HashSet::new(),
+            textures: HashMap::new(),
+        });
+    }
+
+    /// 有對話框開著：鍵盤與縮圖格的操作要讓給它。
+    fn modal_open(&self) -> bool {
+        self.confirm_delete.is_some() || self.transfer.is_some() || self.rename.is_some() || self.dupes.is_some()
     }
 
     // ── 背景結果 ──
@@ -837,7 +1679,11 @@ impl App {
                         continue;
                     }
                     let slot = match image {
-                        Ok(img) => FullSlot::Ready { tex: ctx.load_texture("full", img, TextureOptions::LINEAR), orig },
+                        Ok(frames) => FullSlot::Ready {
+                            frames: frames.into_iter().map(|(img, delay)| (ctx.load_texture("full", img, TextureOptions::LINEAR), delay)).collect(),
+                            orig,
+                            started: Instant::now(),
+                        },
                         Err(e) => FullSlot::Failed(e),
                     };
                     self.fulls.insert(path, slot);
@@ -884,10 +1730,44 @@ impl App {
         })
     }
 
+    /// 兩種模式共用的快速鍵。回傳 true 表示這一格已經處理掉了。
+    fn keys_common(&mut self, ctx: &egui::Context) -> bool {
+        let pressed = |key: Key| ctx.input(|i| i.key_pressed(key));
+        let (ctrl, alt) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.alt));
+        // Ctrl+V：剪貼簿不是文字時 egui 不會送任何事件，只好直接看按鍵狀態
+        let v_down = ctx.input(|i| i.modifiers.ctrl && i.focused) && key_down(0x56);
+        let paste = (v_down && !self.paste_down) || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+        self.paste_down = v_down;
+
+        if ctrl && pressed(Key::Z) {
+            self.undo_last(ctx);
+        } else if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
+            self.copy_to_clipboard();
+        } else if paste {
+            self.paste_from_clipboard(ctx);
+        } else if pressed(Key::F2) {
+            self.open_rename();
+        } else if alt && pressed(Key::C) {
+            self.open_transfer(Transfer::Copy);
+        } else if alt && pressed(Key::M) {
+            self.open_transfer(Transfer::Move);
+        } else {
+            return false;
+        }
+        true
+    }
+
     fn keys_view(&mut self, ctx: &egui::Context) {
+        if self.keys_common(ctx) {
+            return;
+        }
         let pressed = |key: Key| ctx.input(|i| i.key_pressed(key));
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
 
+        if ctrl && pressed(Key::S) {
+            self.save_rotation(ctx);
+            return;
+        }
         if ctrl && pressed(Key::R) {
             self.apply_crop(ctx);
             return;
@@ -939,7 +1819,7 @@ impl App {
         if pressed(Key::F) || pressed(Key::F11) {
             self.set_fullscreen(ctx, !self.fullscreen);
         }
-        if pressed(Key::Delete) {
+        if pressed(Key::Delete) && !self.refuse_in_archive() {
             self.confirm_delete = self.current_file().map(|f| vec![f.path.clone()]);
         }
         if pressed(Key::Escape) || pressed(Key::Enter) {
@@ -948,6 +1828,9 @@ impl App {
     }
 
     fn keys_manage(&mut self, ctx: &egui::Context) {
+        if self.keys_common(ctx) {
+            return;
+        }
         let pressed = |key: Key| ctx.input(|i| i.key_pressed(key));
         let total = self.subdirs.len() + self.files.len();
 
@@ -970,27 +1853,19 @@ impl App {
             return;
         }
 
-        let cols = self.grid_cols.max(1) as isize;
         let rows_per_page = ((self.grid_height / (self.thumb_size + 44.0)).floor() as isize).max(1);
-        let mut delta = 0isize;
-        for (key, step) in [
-            (Key::ArrowRight, 1),
-            (Key::ArrowLeft, -1),
-            (Key::ArrowDown, cols),
-            (Key::ArrowUp, -cols),
-            (Key::PageDown, cols * rows_per_page),
-            (Key::PageUp, -cols * rows_per_page),
-        ] {
+        let mut target = None;
+        let cur = self.sel;
+        for (key, rows) in [(Key::ArrowDown, 1), (Key::ArrowUp, -1), (Key::PageDown, rows_per_page), (Key::PageUp, -rows_per_page)] {
             if pressed(key) {
-                delta += step;
+                target = Some(cur.map_or(0, |c| self.layout.step_rows(c, rows)));
             }
         }
-        let mut target = None;
-        if delta != 0 {
-            target = Some(match self.sel {
-                Some(cur) => (cur as isize + delta).clamp(0, total as isize - 1) as usize,
-                None => 0,
-            });
+        if pressed(Key::ArrowRight) {
+            target = Some(cur.map_or(0, |c| (c + 1).min(total - 1)));
+        }
+        if pressed(Key::ArrowLeft) {
+            target = Some(cur.map_or(0, |c| c.saturating_sub(1)));
         }
         if pressed(Key::Home) {
             target = Some(0);
@@ -999,7 +1874,7 @@ impl App {
             target = Some(total - 1);
         }
         if let Some(target) = target {
-            self.select_one(Some(target));
+            self.select_one(Some(target.min(total - 1)));
             self.scroll_to_sel = true;
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::A)) {
@@ -1013,7 +1888,7 @@ impl App {
                 self.activate(ctx, sel);
             }
         }
-        if pressed(Key::Delete) {
+        if pressed(Key::Delete) && !self.refuse_in_archive() {
             self.confirm_delete = Some(self.picked_files()).filter(|paths| !paths.is_empty());
         }
     }
@@ -1029,6 +1904,53 @@ impl App {
 
     // ── 管理模式介面 ──
 
+    /// 「檔案」選單：管理與檢視模式的工具列共用。
+    fn file_menu(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let has_target = !self.target_files().is_empty();
+        let writable = !self.in_archive();
+        let item = |ui: &mut egui::Ui, enabled: bool, text: &str, shortcut: &str| {
+            ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(shortcut)).clicked()
+        };
+        if item(ui, has_target, "複製到資料夾…", "Alt+C") {
+            self.open_transfer(Transfer::Copy);
+            ui.close_menu();
+        }
+        if item(ui, has_target && writable, "移動到資料夾…", "Alt+M") {
+            self.open_transfer(Transfer::Move);
+            ui.close_menu();
+        }
+        if item(ui, has_target && writable, "重新命名…", "F2") {
+            self.open_rename();
+            ui.close_menu();
+        }
+        ui.separator();
+        if item(ui, has_target, "複製", "Ctrl+C") {
+            self.copy_to_clipboard();
+            ui.close_menu();
+        }
+        if item(ui, writable, "貼上", "Ctrl+V") {
+            self.paste_from_clipboard(&ctx);
+            ui.close_menu();
+        }
+        ui.separator();
+        let undo_text = match self.undo.last() {
+            Some((op, _)) => format!("復原：{}", op.describe()),
+            None => "復原".to_owned(),
+        };
+        if item(ui, !self.undo.is_empty(), &undo_text, "Ctrl+Z") {
+            self.undo_last(&ctx);
+            ui.close_menu();
+        }
+        if self.mode == Mode::Manage {
+            ui.separator();
+            if item(ui, self.files.len() > 1, "尋找重複照片…", "") {
+                self.open_dupes();
+                ui.close_menu();
+            }
+        }
+    }
+
     fn ui_toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui.button("⬆ 上層").clicked() {
@@ -1041,12 +1963,13 @@ impl App {
                 self.tree_children.clear();
                 self.load_dir(&dir);
             }
+            ui.menu_button("檔案 ▾", |ui| self.file_menu(ui));
 
-            let width = (ui.available_width() - 520.0).max(160.0);
+            let width = (ui.available_width() - 640.0).max(160.0);
             let edit = ui.add(egui::TextEdit::singleline(&mut self.path_edit).desired_width(width));
             if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 let target = PathBuf::from(self.path_edit.trim().trim_matches('"'));
-                if target.is_file() {
+                if target.is_file() && !archive::is_archive(&target) {
                     let ctx = ui.ctx().clone();
                     self.open_file(&ctx, &target);
                 } else {
@@ -1056,13 +1979,15 @@ impl App {
 
             ui.separator();
             ui.label("排序");
-            let before = (self.sort, self.sort_desc, self.min_rating);
+            let before = (self.sort, self.sort_desc, self.min_rating, self.group_by_date);
             egui::ComboBox::from_id_salt("sort").selected_text(self.sort.label()).width(80.0).show_ui(ui, |ui| {
-                for key in [SortKey::Name, SortKey::Date, SortKey::Size, SortKey::Type] {
+                for key in SortKey::ALL {
                     ui.selectable_value(&mut self.sort, key, key.label());
                 }
             });
             ui.checkbox(&mut self.sort_desc, "反向");
+            ui.add_enabled(self.sort.is_date(), egui::Checkbox::new(&mut self.group_by_date, "依日期分組"))
+                .on_disabled_hover_text("排序選「修改日期」或「拍攝日期」才能分組");
             let filter_text = if self.min_rating == 0 { "全部".to_owned() } else { format!("{} 以上", stars(self.min_rating)) };
             egui::ComboBox::from_id_salt("rating_filter").selected_text(filter_text).width(90.0).show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.min_rating, 0, "全部");
@@ -1070,7 +1995,10 @@ impl App {
                     ui.selectable_value(&mut self.min_rating, rating, format!("{} 以上", stars(rating)));
                 }
             });
-            if before != (self.sort, self.sort_desc, self.min_rating) {
+            if before != (self.sort, self.sort_desc, self.min_rating, self.group_by_date) {
+                self.catalog.set_config("sort", self.sort.config());
+                self.catalog.set_config("sort_desc", if self.sort_desc { "1" } else { "0" });
+                self.catalog.set_config("group_by_date", if self.group_by_date { "1" } else { "0" });
                 self.resort();
             }
 
@@ -1085,15 +2013,22 @@ impl App {
 
     fn ui_tree(&mut self, ui: &mut egui::Ui) {
         let mut nav = None;
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let dragging = self.drag_files.is_some();
+        let mut drop_target = None;
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             let drives = self.drives.clone();
+            let mut drop = TreeDrop { active: dragging, pointer, target: &mut drop_target };
             for (drive, label) in drives {
-                tree_node(ui, &drive, &label, &self.dir, &mut self.tree_children, &mut nav);
+                tree_node(ui, &drive, &label, &self.dir, &mut self.tree_children, &mut nav, &mut drop);
             }
         });
+        if drop_target.is_some() {
+            self.drop_target = drop_target;
+        }
         if let Some(dir) = nav {
-            if dir != self.dir {
+            if dir != self.dir && !dragging {
                 self.load_dir(&dir);
             }
         }
@@ -1102,6 +2037,7 @@ impl App {
     fn ui_grid(&mut self, ui: &mut egui::Ui) {
         let total = self.subdirs.len() + self.files.len();
         if total == 0 {
+            self.layout = GridLayout::default();
             ui.centered_and_justified(|ui| ui.label("這個資料夾沒有可顯示的影像"));
             return;
         }
@@ -1119,12 +2055,12 @@ impl App {
 
         let cell = vec2(self.thumb_size + 16.0, self.thumb_size + 44.0);
         let cols = ((ui.available_width() / cell.x).floor() as usize).max(1);
-        let rows = total.div_ceil(cols);
         self.grid_cols = cols;
-        // show_rows 的列距含外層的 item_spacing；歸零後每列剛好 cell.y，捲動與框選的座標才對得上
-        ui.spacing_mut().item_spacing.y = 0.0;
+        let blocks = if self.group_by_date && self.sort.is_date() { date_blocks(&self.files, self.sort, self.subdirs.len()) } else { Vec::new() };
+        let layout = GridLayout::new(total, cols, cell, &blocks);
+        let content_height = layout.height();
 
-        // ── 拖曳框選：在縮圖區按住左鍵拖出矩形，碰到的格子都選取 ──
+        // ── 拖曳：從選取的檔案開始拖是要搬到資料夾；從其他地方開始拖是框選 ──
         let view = self.grid_rect;
         let (press, pointer, down, dragging, mods) = ui.input(|i| {
             (i.pointer.press_origin(), i.pointer.interact_pos(), i.pointer.primary_down(), i.pointer.is_decidedly_dragging(), i.modifiers)
@@ -1138,11 +2074,17 @@ impl App {
         let to_content = |p: Pos2, offset: f32| pos2(p.x - view.left(), p.y - view.top() + offset);
         if !down {
             self.marquee = None;
-        } else if self.marquee.is_none() && dragging && self.confirm_delete.is_none() && ui.ctx().dragged_id().is_none() {
+        } else if self.marquee.is_none() && self.drag_files.is_none() && dragging && !self.modal_open() && ui.ctx().dragged_id().is_none() {
             if let Some(press) = press.filter(|p| on_grid(*p)) {
-                // 按著 Ctrl／Shift 拖曳是加選，否則重新選
-                let keep = if mods.command || mods.shift { self.picked.clone() } else { BTreeSet::new() };
-                self.marquee = Some((to_content(press, self.grid_offset), keep));
+                let start = to_content(press, self.grid_offset);
+                let on_picked_file = layout.hit(start).is_some_and(|i| i >= self.subdirs.len() && self.picked.contains(&i));
+                if on_picked_file {
+                    self.drag_files = Some(self.picked_files());
+                } else {
+                    // 按著 Ctrl／Shift 拖曳是加選，否則重新選
+                    let keep = if mods.command || mods.shift { self.picked.clone() } else { BTreeSet::new() };
+                    self.marquee = Some((start, keep));
+                }
             }
         }
         let mut marquee_scroll = None;
@@ -1157,14 +2099,14 @@ impl App {
             };
             let mut offset = self.grid_offset;
             if over != 0.0 {
-                let max = (rows as f32 * cell.y - view.height()).max(0.0);
+                let max = (content_height - view.height()).max(0.0);
                 offset = (offset + (over * 0.25).clamp(-40.0, 40.0)).clamp(0.0, max);
                 marquee_scroll = Some(offset);
                 ui.ctx().request_repaint();
             }
             let end = to_content(pointer.clamp(view.min, view.max), offset);
             let mut picked = keep.clone();
-            picked.extend(marquee_hits(*start, end, cell, cols, total));
+            picked.extend(layout.marquee(*start, end));
             if !self.sel.is_some_and(|sel| picked.contains(&sel)) {
                 self.sel = picked.first().copied();
             }
@@ -1176,16 +2118,21 @@ impl App {
             area = area.vertical_scroll_offset(offset);
         }
         if std::mem::take(&mut self.scroll_to_sel) {
-            if let Some(sel) = self.sel {
-                // 只在選取格跑出可視範圍時才捲動
-                let top = (sel / cols) as f32 * cell.y;
-                if top < self.grid_offset {
-                    area = area.vertical_scroll_offset(top);
-                } else if top + cell.y > self.grid_offset + self.grid_height && self.grid_height > 0.0 {
-                    area = area.vertical_scroll_offset(top + cell.y - self.grid_height);
+            match self.sel.and_then(|sel| layout.cell_rect(sel)) {
+                Some(rect) => {
+                    // 只在選取格跑出可視範圍時才捲動；分組的第一列連標題一起捲進來
+                    let top = if rect.top() >= HEADER_HEIGHT && layout.hit(pos2(1.0, rect.top() - 1.0)).is_none() {
+                        rect.top() - HEADER_HEIGHT
+                    } else {
+                        rect.top()
+                    };
+                    if top < self.grid_offset {
+                        area = area.vertical_scroll_offset(top);
+                    } else if rect.bottom() > self.grid_offset + self.grid_height && self.grid_height > 0.0 {
+                        area = area.vertical_scroll_offset(rect.bottom() - self.grid_height);
+                    }
                 }
-            } else {
-                area = area.vertical_scroll_offset(0.0);
+                None => area = area.vertical_scroll_offset(0.0),
             }
         }
 
@@ -1193,117 +2140,131 @@ impl App {
         let mut clicked_cell = false;
         let mut requests = Vec::new();
         // 這一格畫面上還在等縮圖的檔案
-        let mut pending = std::collections::HashSet::new();
+        let mut pending = HashSet::new();
         let want_tier = Tier::for_display(self.thumb_size * ui.ctx().pixels_per_point());
         let ctx = ui.ctx().clone();
         let selection_color = ui.visuals().selection.bg_fill;
+        let drag_pointer = self.drag_files.as_ref().and(pointer);
+        let mut drop_target = None;
 
-        let output = area.show_rows(ui, cell.y, rows, |ui, range| {
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            for row in range {
-                ui.horizontal(|ui| {
-                    for col in 0..cols {
-                        let index = row * cols + col;
-                        if index >= total {
-                            break;
-                        }
-                        let (rect, response) = ui.allocate_exact_size(cell, Sense::click());
-                        if response.clicked() {
-                            clicked_cell = true;
-                            if mods.shift {
-                                // Shift：從焦點格選到這一格
-                                let anchor = self.sel.unwrap_or(index);
-                                self.sel = Some(anchor);
-                                self.picked = (anchor.min(index)..=anchor.max(index)).collect();
-                            } else if mods.command {
-                                // Ctrl：切換這一格
-                                if self.picked.remove(&index) {
-                                    // 焦點移到離這一格最近、還選著的那格
-                                    self.sel = self.picked.iter().copied().min_by_key(|i| i.abs_diff(index));
-                                } else {
-                                    self.picked.insert(index);
-                                    self.sel = Some(index);
-                                }
+        let output = area.show_viewport(ui, |ui, viewport| {
+            let origin = ui.max_rect().min;
+            ui.set_height(content_height);
+            ui.set_width(ui.available_width());
+            for r in layout.rows_between(viewport.min.y, viewport.max.y) {
+                let row = &layout.rows[r];
+                let (start, len) = match &row.kind {
+                    RowKind::Header(label) => {
+                        let painter = ui.painter();
+                        let y = origin.y + row.y;
+                        painter.text(pos2(origin.x + 10.0, y + row.height / 2.0 + 2.0), Align2::LEFT_CENTER, label, FontId::proportional(15.0), Color32::from_rgb(200, 210, 225));
+                        painter.hline(origin.x + 6.0..=origin.x + cols as f32 * cell.x - 6.0, y + row.height - 3.0, egui::Stroke::new(1.0_f32, Color32::from_gray(70)));
+                        continue;
+                    }
+                    RowKind::Cells { start, len } => (*start, *len),
+                };
+                for index in start..start + len {
+                    let rect = Rect::from_min_size(origin + vec2((index - start) as f32 * cell.x, row.y), cell);
+                    let response = ui.interact(rect, ui.id().with(("cell", index)), Sense::click());
+                    if response.clicked() {
+                        clicked_cell = true;
+                        if mods.shift {
+                            // Shift：從焦點格選到這一格
+                            let anchor = self.sel.unwrap_or(index);
+                            self.sel = Some(anchor);
+                            self.picked = (anchor.min(index)..=anchor.max(index)).collect();
+                        } else if mods.command {
+                            // Ctrl：切換這一格
+                            if self.picked.remove(&index) {
+                                // 焦點移到離這一格最近、還選著的那格
+                                self.sel = self.picked.iter().copied().min_by_key(|i| i.abs_diff(index));
                             } else {
-                                self.select_one(Some(index));
+                                self.picked.insert(index);
+                                self.sel = Some(index);
                             }
-                        }
-                        if response.double_clicked() {
-                            activate = Some(index);
-                        }
-
-                        let painter = ui.painter_at(rect);
-                        if self.picked.contains(&index) {
-                            painter.rect_filled(rect.shrink(2.0), 6.0, selection_color);
-                        } else if response.hovered() {
-                            painter.rect_filled(rect.shrink(2.0), 6.0, Color32::from_white_alpha(12));
-                        }
-                        let image_area = Rect::from_min_size(rect.min + vec2(8.0, 6.0), Vec2::splat(self.thumb_size));
-                        let center = image_area.center();
-
-                        let (name, rating) = if let Some(dir) = self.subdirs.get(index) {
-                            painter.text(
-                                center,
-                                Align2::CENTER_CENTER,
-                                "📁",
-                                FontId::proportional(self.thumb_size * 0.5),
-                                Color32::from_rgb(230, 190, 90),
-                            );
-                            (dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), 0)
                         } else {
-                            let file = &self.files[index - self.subdirs.len()];
-                            match self.thumbs.get_mut(&file.path) {
-                                Some(slot) => {
-                                    slot.last_used = self.frame_no;
-                                    // 縮圖格放大到小縮圖不夠用時，補要大的；在那之前先畫小的
-                                    if slot.requested < want_tier && !slot.failed {
-                                        slot.requested = want_tier;
-                                        requests.push((file.path.clone(), want_tier));
-                                    }
-                                    if !slot.failed && (slot.tex.is_none() || slot.requested > slot.tier) {
-                                        pending.insert(file.path.clone());
-                                    }
-                                    if let Some(tex) = &slot.tex {
-                                        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                                        painter.image(tex.id(), fit_rect(image_area, tex.size_vec2()), uv, Color32::WHITE);
-                                    } else if slot.failed {
-                                        painter.text(center, Align2::CENTER_CENTER, "無法讀取", FontId::proportional(13.0), Color32::GRAY);
-                                    }
-                                }
-                                None => {
-                                    // 佔位，避免同一張重複排入佇列
-                                    self.thumbs.insert(
-                                        file.path.clone(),
-                                        ThumbSlot { tex: None, tier: want_tier, requested: want_tier, failed: false, orig: (0, 0), last_used: self.frame_no },
-                                    );
+                            self.select_one(Some(index));
+                        }
+                    }
+                    if response.double_clicked() {
+                        activate = Some(index);
+                    }
+
+                    let painter = ui.painter_at(rect);
+                    // 拖著檔案經過資料夾：這格是放下的目標
+                    let is_drop = drag_pointer.is_some_and(|p| rect.contains(p)) && self.subdirs.get(index).is_some_and(|d| d.is_dir());
+                    if is_drop {
+                        drop_target = self.subdirs.get(index).cloned();
+                        painter.rect_filled(rect.shrink(2.0), 6.0, Color32::from_rgb(40, 90, 60));
+                    } else if self.picked.contains(&index) {
+                        painter.rect_filled(rect.shrink(2.0), 6.0, selection_color);
+                    } else if response.hovered() {
+                        painter.rect_filled(rect.shrink(2.0), 6.0, Color32::from_white_alpha(12));
+                    }
+                    let image_area = Rect::from_min_size(rect.min + vec2(8.0, 6.0), Vec2::splat(self.thumb_size));
+                    let center = image_area.center();
+
+                    let (name, rating) = if let Some(dir) = self.subdirs.get(index) {
+                        let (icon, color) = if dir.is_dir() { ("📁", Color32::from_rgb(230, 190, 90)) } else { ("📦", Color32::from_rgb(190, 160, 120)) };
+                        painter.text(center, Align2::CENTER_CENTER, icon, FontId::proportional(self.thumb_size * 0.5), color);
+                        (dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), 0)
+                    } else {
+                        let file = &self.files[index - self.subdirs.len()];
+                        match self.thumbs.get_mut(&file.path) {
+                            Some(slot) => {
+                                slot.last_used = self.frame_no;
+                                // 縮圖格放大到小縮圖不夠用時，補要大的；在那之前先畫小的
+                                if slot.requested < want_tier && !slot.failed {
+                                    slot.requested = want_tier;
                                     requests.push((file.path.clone(), want_tier));
+                                }
+                                if !slot.failed && (slot.tex.is_none() || slot.requested > slot.tier) {
                                     pending.insert(file.path.clone());
                                 }
+                                if let Some(tex) = &slot.tex {
+                                    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                                    painter.image(tex.id(), fit_rect(image_area, tex.size_vec2()), uv, Color32::WHITE);
+                                } else if slot.failed {
+                                    painter.text(center, Align2::CENTER_CENTER, "無法讀取", FontId::proportional(13.0), Color32::GRAY);
+                                }
                             }
-                            (file.name.clone(), file.rating)
-                        };
-
-                        if rating > 0 {
-                            painter.text(
-                                image_area.left_bottom() + vec2(2.0, -2.0),
-                                Align2::LEFT_BOTTOM,
-                                stars(rating),
-                                FontId::proportional(13.0),
-                                Color32::from_rgb(255, 200, 60),
-                            );
+                            None => {
+                                // 佔位，避免同一張重複排入佇列
+                                self.thumbs.insert(
+                                    file.path.clone(),
+                                    ThumbSlot { tex: None, tier: want_tier, requested: want_tier, failed: false, orig: (0, 0), last_used: self.frame_no },
+                                );
+                                requests.push((file.path.clone(), want_tier));
+                                pending.insert(file.path.clone());
+                            }
                         }
-                        let mut job = egui::text::LayoutJob::simple_singleline(name, FontId::proportional(12.5), Color32::LIGHT_GRAY);
-                        job.wrap = egui::text::TextWrapping::truncate_at_width(cell.x - 12.0);
-                        let galley = ctx.fonts(|f| f.layout_job(job));
-                        let text_pos = pos2(center.x - galley.size().x / 2.0, image_area.bottom() + 8.0);
-                        painter.galley(text_pos, galley, Color32::LIGHT_GRAY);
+                        (file.name.clone(), file.rating)
+                    };
+
+                    if rating > 0 {
+                        painter.text(
+                            image_area.left_bottom() + vec2(2.0, -2.0),
+                            Align2::LEFT_BOTTOM,
+                            stars(rating),
+                            FontId::proportional(13.0),
+                            Color32::from_rgb(255, 200, 60),
+                        );
                     }
-                });
+                    let mut job = egui::text::LayoutJob::simple_singleline(name, FontId::proportional(12.5), Color32::LIGHT_GRAY);
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(cell.x - 12.0);
+                    let galley = ctx.fonts(|f| f.layout_job(job));
+                    let text_pos = pos2(center.x - galley.size().x / 2.0, image_area.bottom() + 8.0);
+                    painter.galley(text_pos, galley, Color32::LIGHT_GRAY);
+                }
             }
         });
         self.grid_offset = output.state.offset.y;
         self.grid_height = output.inner_rect.height();
         self.grid_rect = output.inner_rect;
+        self.layout = layout;
+        if drop_target.is_some() {
+            self.drop_target = drop_target;
+        }
 
         if let (Some((start, _)), Some(pointer)) = (&self.marquee, pointer) {
             // 畫框選矩形；起點是內容座標，捲動後要換回畫面座標
@@ -1329,8 +2290,8 @@ impl App {
                 None => {}
             }
         }
-        // 刪除確認框開著時不開圖、不換資料夾，免得確認的對象跟畫面對不上
-        if let Some(index) = activate.filter(|_| self.confirm_delete.is_none()) {
+        // 對話框開著時不開圖、不換資料夾，免得操作的對象跟畫面對不上
+        if let Some(index) = activate.filter(|_| !self.modal_open()) {
             self.activate(&ctx, index);
         }
     }
@@ -1380,10 +2341,10 @@ impl App {
     }
 
     fn ui_manage(&mut self, ctx: &egui::Context) {
-        if !ctx.wants_keyboard_input() && self.confirm_delete.is_none() {
+        if !ctx.wants_keyboard_input() && !self.modal_open() {
             self.keys_manage(ctx);
         }
-        if self.confirm_delete.is_none() {
+        if !self.modal_open() {
             // 滑鼠側鍵：上一頁／下一頁
             let (back, forward) = ctx.input(|i| {
                 (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2))
@@ -1433,7 +2394,7 @@ impl App {
     // ── 檢視模式介面 ──
 
     fn ui_view(&mut self, ctx: &egui::Context) {
-        if self.confirm_delete.is_none() {
+        if !self.modal_open() && !ctx.wants_keyboard_input() {
             self.keys_view(ctx);
         }
         if self.mode != Mode::View {
@@ -1445,7 +2406,7 @@ impl App {
         };
 
         if !self.fullscreen {
-            let (mut back, mut apply) = (false, false);
+            let (mut back, mut apply, mut save) = (false, false, false);
             egui::TopBottomPanel::top("view_tools").show(ctx, |ui| {
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
@@ -1459,6 +2420,11 @@ impl App {
                     if ui.button(icon("⟳")).on_hover_text("順時針旋轉 90°（R）").clicked() {
                         self.rotate(1);
                     }
+                    save = ui
+                        .add_enabled(self.rotation != 0 && !self.in_archive(), egui::Button::new(icon("💾")))
+                        .on_hover_text("把旋轉存回檔案（Ctrl+S）：JPEG 只改 EXIF 方向，畫質不變")
+                        .on_disabled_hover_text("先用 R／L 旋轉，再按這裡存回檔案")
+                        .clicked();
                     ui.separator();
                     let pixels = self.crop.sel.zip(self.view_size()).map(|(s, size)| crop_pixels(s, size));
                     apply = ui
@@ -1472,6 +2438,8 @@ impl App {
                             self.crop = CropState::default();
                         }
                     }
+                    ui.separator();
+                    ui.menu_button(RichText::new("☰").size(20.0), |ui| self.file_menu(ui)).response.on_hover_text("檔案操作");
                 });
                 ui.add_space(3.0);
             });
@@ -1481,6 +2449,10 @@ impl App {
             }
             if apply {
                 self.apply_crop(ctx);
+                return;
+            }
+            if save {
+                self.save_rotation(ctx);
                 return;
             }
         }
@@ -1511,7 +2483,7 @@ impl App {
                         ui.label(&self.status);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.weak("拖曳 框選　Ctrl+R 裁切　右鍵拖曳 平移　滾輪 換圖　Ctrl+滾輪 縮放　0 適合視窗　1 原寸　F 全螢幕");
+                        ui.weak("拖曳 框選　Ctrl+R 裁切　R／L 旋轉　Ctrl+S 存回　右鍵拖曳 平移　滾輪 換圖　Ctrl+滾輪 縮放　0 適合視窗　1 原寸　F 全螢幕");
                     });
                 });
             });
@@ -1524,7 +2496,14 @@ impl App {
 
             // 全圖還沒解完就先拿縮圖墊著，換圖才不會閃黑
             let (tex, orig) = match self.fulls.get(&file.path) {
-                Some(FullSlot::Ready { tex, orig }) => (Some(tex.clone()), *orig),
+                Some(FullSlot::Ready { frames, orig, started }) => {
+                    // 動畫：到下一格的時間再重畫
+                    let (tex, next) = FullSlot::current(frames, *started);
+                    if let Some(next) = next {
+                        ctx.request_repaint_after(next);
+                    }
+                    (Some(tex.clone()), *orig)
+                }
                 Some(FullSlot::Failed(error)) => {
                     painter.text(area.center(), Align2::CENTER_CENTER, format!("無法顯示：{error}"), FontId::proportional(16.0), Color32::LIGHT_RED);
                     (None, (0, 0))
@@ -1685,16 +2664,324 @@ impl App {
             None => {}
         }
     }
+    fn ui_transfer(&mut self, ctx: &egui::Context) {
+        let Some((mode, paths, typed)) = self.transfer.as_mut() else { return };
+        let (mode, count) = (*mode, paths.len());
+        let mut chosen: Option<PathBuf> = None;
+        let mut cancel = false;
+        egui::Window::new(format!("{}到資料夾", mode.verb()))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!("要{}的檔案：{count} 個", mode.verb()));
+                if mode == Transfer::Copy && archive::member(&paths[0]).is_some() {
+                    ui.weak("（從壓縮檔解出來）");
+                }
+                ui.add_space(6.0);
+                if !self.recent_dests.is_empty() {
+                    ui.weak("最近用過的資料夾");
+                    for dest in &self.recent_dests {
+                        if ui.button(dest.to_string_lossy()).clicked() {
+                            chosen = Some(dest.clone());
+                        }
+                    }
+                    ui.add_space(6.0);
+                }
+                ui.weak("其他資料夾");
+                ui.horizontal(|ui| {
+                    let edit = ui.add(egui::TextEdit::singleline(typed).desired_width(360.0).hint_text("貼上或輸入資料夾路徑"));
+                    if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !typed.trim().is_empty() {
+                        chosen = Some(PathBuf::from(typed.trim().trim_matches('"')));
+                    }
+                    if ui.button("瀏覽…").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().set_directory(&self.dir).pick_folder() {
+                            chosen = Some(dir);
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!typed.trim().is_empty(), egui::Button::new(mode.verb())).clicked() {
+                        chosen = Some(PathBuf::from(typed.trim().trim_matches('"')));
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            cancel = true;
+        }
+        if cancel {
+            self.transfer = None;
+        } else if let Some(dest) = chosen {
+            let (mode, paths, _) = self.transfer.take().unwrap();
+            self.run_transfer(ctx, mode, paths, dest);
+        }
+    }
+
+    fn ui_rename(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.rename.take() else { return };
+        let plan = self.rename_plan(&dialog);
+        let single = dialog.paths.len() == 1;
+        let (mut ok, mut cancel) = (false, false);
+        egui::Window::new(if single { "重新命名" } else { "批次重新命名" })
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                if single {
+                    ui.label("新檔名");
+                } else {
+                    ui.label(format!("{} 個檔案，依目前的排序編號", dialog.paths.len()));
+                    ui.weak("範本可用：{name} 原檔名、{n} 流水號、{date} 拍攝日期、{time} 拍攝時間；副檔名不變");
+                }
+                let output = egui::TextEdit::singleline(&mut dialog.text).desired_width(420.0).show(ui);
+                if dialog.focus {
+                    // 一打開就選取主檔名（不含副檔名），直接打字就能取代
+                    output.response.request_focus();
+                    let stem = if single { Path::new(&dialog.text).file_stem().map_or(0, |s| s.to_string_lossy().chars().count()) } else { dialog.text.chars().count() };
+                    let mut state = output.state;
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(stem))));
+                    state.store(ui.ctx(), output.response.id);
+                    dialog.focus = false;
+                }
+                if output.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    ok = true;
+                }
+                if !single {
+                    ui.horizontal(|ui| {
+                        ui.label("起始號碼");
+                        ui.add(egui::DragValue::new(&mut dialog.start).range(0..=999_999));
+                        ui.label("位數");
+                        ui.add(egui::DragValue::new(&mut dialog.digits).range(1..=6));
+                    });
+                }
+                ui.add_space(6.0);
+                match &plan {
+                    Ok(plan) if plan.is_empty() => {
+                        ui.weak("檔名沒有變");
+                    }
+                    Ok(plan) => {
+                        if !single {
+                            egui::Grid::new("rename_preview").num_columns(3).striped(true).show(ui, |ui| {
+                                for (from, to) in plan.iter().take(8) {
+                                    ui.label(fileops::file_name(from));
+                                    ui.label("→");
+                                    ui.label(fileops::file_name(to));
+                                    ui.end_row();
+                                }
+                            });
+                            if plan.len() > 8 {
+                                ui.weak(format!("…還有 {} 個", plan.len() - 8));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        ui.colored_label(Color32::LIGHT_RED, format!("{e:#}"));
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(plan.as_ref().is_ok_and(|p| !p.is_empty()), egui::Button::new("改名")).clicked() {
+                        ok = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            cancel = true;
+        }
+        if cancel {
+            return;
+        }
+        match plan {
+            Ok(plan) if ok && !plan.is_empty() => {
+                if !single {
+                    self.catalog.set_config("rename_template", &dialog.text);
+                }
+                self.run_rename(ctx, plan);
+            }
+            _ => self.rename = Some(dialog),
+        }
+    }
+
+    fn ui_dupes(&mut self, ctx: &egui::Context) {
+        let Some(mut win) = self.dupes.take() else { return };
+        if let Some(result) = win.scan.as_ref().and_then(|s| s.take()) {
+            win.hashes = result;
+            win.scan = None;
+            win.regroup();
+        }
+        // 已經刪掉（或被外部搬走）的檔案從結果拿掉
+        if win.scan.is_none() {
+            let alive: HashSet<&PathBuf> = self.all_files.iter().map(|f| &f.path).collect();
+            if win.hashes.iter().any(|(p, _)| !alive.contains(p)) {
+                win.hashes.retain(|(p, _)| alive.contains(p));
+                win.regroup();
+            }
+        }
+        let mut open = true;
+        let mut delete = None;
+        let mut select = None;
+        egui::Window::new("尋找重複照片").open(&mut open).default_size([760.0, 520.0]).resizable(true).show(ctx, |ui| {
+            if let Some(scan) = &win.scan {
+                let done = scan.done.load(std::sync::atomic::Ordering::Relaxed);
+                ui.label(format!("比對中：{done} / {}", scan.total));
+                ui.add(egui::ProgressBar::new(done as f32 / scan.total.max(1) as f32).show_percentage());
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.label("相似程度");
+                if ui.add(egui::Slider::new(&mut win.max_distance, 0..=12).show_value(false)).on_hover_text("越往左越嚴格（0 是幾乎一模一樣），越往右連很像的也算").changed() {
+                    win.regroup();
+                }
+                ui.weak(match win.max_distance {
+                    0..=2 => "幾乎相同",
+                    3..=6 => "很像",
+                    _ => "有點像",
+                });
+            });
+            let members: usize = win.groups.iter().map(Vec::len).sum();
+            ui.label(format!("找到 {} 組、共 {members} 張", win.groups.len()));
+            ui.horizontal(|ui| {
+                if ui.button("每組只留解析度最高的一張").on_hover_text("解析度一樣時留檔案最大的").clicked() {
+                    win.marked.clear();
+                    for group in &win.groups {
+                        let score = |i: &usize| {
+                            let path = &win.hashes[*i].0;
+                            let (w, h) = loader::load_or_make_thumb(&self.catalog, path, Tier::Small).map(|t| t.1).unwrap_or((0, 0));
+                            let size = self.all_files.iter().find(|f| &f.path == path).map_or(0, |f| f.size);
+                            (w as u64 * h as u64, size)
+                        };
+                        let keep = group.iter().max_by_key(|i| score(i)).copied();
+                        win.marked.extend(group.iter().filter(|&&i| Some(i) != keep).map(|&i| win.hashes[i].0.clone()));
+                    }
+                }
+                if ui.button("全部取消勾選").clicked() {
+                    win.marked.clear();
+                }
+                let count = win.marked.len();
+                if ui.add_enabled(count > 0 && !self.in_archive(), egui::Button::new(format!("把勾選的 {count} 張移到資源回收筒"))).clicked() {
+                    delete = Some(win.marked.iter().cloned().collect::<Vec<_>>());
+                }
+            });
+            ui.separator();
+            let mut budget = 6;
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for (n, group) in win.groups.iter().enumerate() {
+                    ui.weak(format!("第 {} 組", n + 1));
+                    ui.horizontal_wrapped(|ui| {
+                        for &i in group {
+                            let path = win.hashes[i].0.clone();
+                            ui.vertical(|ui| {
+                                ui.set_width(150.0);
+                                let (rect, response) = ui.allocate_exact_size(vec2(150.0, 120.0), Sense::click());
+                                // 看得到才載入縮圖，一格最多載幾張，捲動才不會卡
+                                if ui.is_rect_visible(rect) && !win.textures.contains_key(&path) && budget > 0 {
+                                    budget -= 1;
+                                    let tex = loader::load_or_make_thumb(&self.catalog, &path, Tier::Small).ok().map(|(img, ..)| {
+                                        let size = [img.width() as usize, img.height() as usize];
+                                        ctx.load_texture("dupe", egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), TextureOptions::LINEAR)
+                                    });
+                                    win.textures.insert(path.clone(), tex);
+                                }
+                                match win.textures.get(&path) {
+                                    Some(Some(tex)) => {
+                                        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                                        ui.painter().image(tex.id(), fit_rect(rect, tex.size_vec2()), uv, Color32::WHITE);
+                                    }
+                                    Some(None) => {
+                                        ui.painter().text(rect.center(), Align2::CENTER_CENTER, "無法讀取", FontId::proportional(13.0), Color32::GRAY);
+                                    }
+                                    None => {
+                                        ui.ctx().request_repaint();
+                                    }
+                                }
+                                if response.on_hover_text("點一下在縮圖格裡選取這張").clicked() {
+                                    select = Some(path.clone());
+                                }
+                                let mut checked = win.marked.contains(&path);
+                                let name = fileops::file_name(&path);
+                                if ui.checkbox(&mut checked, name).changed() {
+                                    if checked {
+                                        win.marked.insert(path.clone());
+                                    } else {
+                                        win.marked.remove(&path);
+                                    }
+                                }
+                                if let Some(f) = self.all_files.iter().find(|f| f.path == path) {
+                                    ui.weak(format_size(f.size));
+                                }
+                            });
+                        }
+                    });
+                    ui.separator();
+                }
+            });
+        });
+        if let Some(path) = select {
+            if self.min_rating > 0 && !self.files.iter().any(|f| f.path == path) {
+                self.min_rating = 0;
+                self.resort();
+            }
+            self.select_paths(std::slice::from_ref(&path));
+        }
+        if let Some(paths) = delete {
+            self.confirm_delete = Some(paths);
+        }
+        if open && !ctx.input(|i| i.key_pressed(Key::Escape) && self.confirm_delete.is_none()) {
+            self.dupes = Some(win);
+        }
+    }
+
+    /// 放開拖曳中的檔案：放在資料夾上就移動過去（按住 Ctrl 是複製）。
+    fn finish_drag(&mut self, ctx: &egui::Context) {
+        let Some(files) = self.drag_files.as_ref() else { return };
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.drag_files = None;
+            return;
+        }
+        let copy = ctx.input(|i| i.modifiers.ctrl) || self.in_archive();
+        let mode = if copy { Transfer::Copy } else { Transfer::Move };
+        if let Some(pointer) = ctx.input(|i| i.pointer.hover_pos()) {
+            let text = match &self.drop_target {
+                Some(target) => format!("{} {} 個檔案到「{}」", mode.verb(), files.len(), fileops::file_name(target)),
+                None => format!("{} {} 個檔案：拖到資料夾上放開（按住 Ctrl 是複製，Esc 取消）", mode.verb(), files.len()),
+            };
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag_files")));
+            let galley = painter.layout_no_wrap(text, FontId::proportional(14.0), Color32::WHITE);
+            let rect = Rect::from_min_size(pointer + vec2(16.0, 12.0), galley.size()).expand(6.0);
+            painter.rect_filled(rect, 4.0, Color32::from_black_alpha(220));
+            painter.galley(rect.min + vec2(6.0, 6.0), galley, Color32::WHITE);
+            ctx.set_cursor_icon(if self.drop_target.is_some() { egui::CursorIcon::Copy } else { egui::CursorIcon::NoDrop });
+        }
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            let files = self.drag_files.take().unwrap_or_default();
+            if let Some(target) = self.drop_target.take() {
+                if fileops::same_path(&target, &self.dir) && mode == Transfer::Move {
+                    return;
+                }
+                self.run_transfer(ctx, mode, files, target);
+            }
+        }
+    }
+
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_no += 1;
         self.drain_loader(ctx);
+        self.poll_watcher(ctx);
+        self.drop_target = None;
 
         // 把檔案或資料夾拖進視窗就開啟
         if let Some(path) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
-            if path.is_dir() {
+            if path.is_dir() || archive::is_archive(&path) {
                 if self.mode == Mode::View {
                     self.leave_view(ctx);
                 }
@@ -1713,6 +3000,10 @@ impl eframe::App for App {
         if confirming {
             self.ui_confirm_delete(ctx);
         }
+        self.ui_transfer(ctx);
+        self.ui_rename(ctx);
+        self.ui_dupes(ctx);
+        self.finish_drag(ctx);
 
         let title = match self.mode {
             Mode::View => match self.files.get(self.view_idx) {
@@ -1733,7 +3024,7 @@ mod tests {
     use super::*;
 
     fn entry(name: &str, size: u64, mtime: i64, rating: u8) -> FileEntry {
-        FileEntry { path: PathBuf::from(name), name: name.to_owned(), size, mtime, rating }
+        FileEntry { path: PathBuf::from(name), name: name.to_owned(), size, mtime, rating, taken: None }
     }
 
     fn names(list: &[FileEntry]) -> Vec<&str> {
@@ -1773,8 +3064,8 @@ mod tests {
 
     #[test]
     fn 框選碰到的格子都算_超出範圍的不算() {
-        let cell = vec2(100.0, 100.0);
-        let hits = |a: (f32, f32), b: (f32, f32)| marquee_hits(pos2(a.0, a.1), pos2(b.0, b.1), cell, 3, 7).into_iter().collect::<Vec<_>>();
+        let layout = GridLayout::new(7, 3, vec2(100.0, 100.0), &[]);
+        let hits = |a: (f32, f32), b: (f32, f32)| layout.marquee(pos2(a.0, a.1), pos2(b.0, b.1)).into_iter().collect::<Vec<_>>();
         assert_eq!(hits((50.0, 50.0), (150.0, 150.0)), [0, 1, 3, 4]);
         // 反方向拖結果一樣
         assert_eq!(hits((150.0, 150.0), (50.0, 50.0)), [0, 1, 3, 4]);
@@ -1783,6 +3074,67 @@ mod tests {
         assert_eq!(hits((350.0, 10.0), (400.0, 20.0)), Vec::<usize>::new());
         // 拖到內容外面只算到邊界
         assert_eq!(hits((-50.0, 120.0), (900.0, 9000.0)), [3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn 分組版面_每組從新的一列開始_有標題列() {
+        // 2 個資料夾＋兩組檔案（3 張、2 張），每列 2 格
+        let blocks = vec![(2, "A".to_owned()), (5, "B".to_owned())];
+        let layout = GridLayout::new(7, 2, vec2(100.0, 100.0), &blocks);
+        let kinds: Vec<String> = layout
+            .rows
+            .iter()
+            .map(|r| match &r.kind {
+                RowKind::Header(l) => l.clone(),
+                RowKind::Cells { start, len } => format!("{start}+{len}"),
+            })
+            .collect();
+        assert_eq!(kinds, ["0+2", "A", "2+2", "4+1", "B", "5+2"]);
+        assert_eq!(layout.height(), 4.0 * 100.0 + 2.0 * HEADER_HEIGHT);
+        assert_eq!(layout.cell_rect(4).unwrap().min, pos2(0.0, 200.0 + HEADER_HEIGHT));
+        assert_eq!(layout.cell_rect(6).unwrap().min, pos2(100.0, 300.0 + 2.0 * HEADER_HEIGHT));
+        assert_eq!(layout.cell_rect(7), None);
+        // 點到標題列不算任何一格
+        assert_eq!(layout.hit(pos2(50.0, 110.0)), None);
+        assert_eq!(layout.hit(pos2(150.0, 100.0 + HEADER_HEIGHT + 5.0)), Some(3));
+        // 第二組只有 1 格的那列，右半邊是空的
+        assert_eq!(layout.hit(pos2(150.0, 200.0 + HEADER_HEIGHT + 5.0)), None);
+        // 上下移動跳過標題、盡量留在同一欄
+        assert_eq!(layout.step_rows(1, 1), 3);
+        assert_eq!(layout.step_rows(3, 1), 4);
+        assert_eq!(layout.step_rows(4, 1), 5);
+        assert_eq!(layout.step_rows(6, -1), 4);
+        assert_eq!(layout.step_rows(6, -10), 1);
+        assert_eq!(layout.step_rows(0, 10), 5);
+        // 框選跨過標題
+        let picked: Vec<usize> = layout.marquee(pos2(10.0, 50.0), pos2(10.0, 250.0)).into_iter().collect();
+        assert_eq!(picked, [0, 2, 4]);
+        let picked: Vec<usize> = layout.marquee(pos2(10.0, 50.0), pos2(10.0, 120.0)).into_iter().collect();
+        assert_eq!(picked, [0]);
+    }
+
+    #[test]
+    fn 依日期分組的標題() {
+        let day = 86_400;
+        let mut files = vec![entry("a", 1, 0, 0), entry("b", 1, 0, 0), entry("c", 1, 0, 0)];
+        files[0].taken = Some(19_000 * day + 10);
+        files[1].taken = Some(19_000 * day + 500);
+        files[2].taken = Some(19_001 * day);
+        let blocks = date_blocks(&files, SortKey::Taken, 4);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].0, 4);
+        assert_eq!(blocks[1].0, 6);
+        assert!(blocks[0].1.starts_with("2022-01-08（星期六）"), "{}", blocks[0].1);
+        assert!(blocks[0].1.ends_with("2 張"));
+        assert!(blocks[1].1.ends_with("1 張"));
+    }
+
+    #[test]
+    fn 依拍攝日期排序_沒有exif的用修改時間() {
+        let mut all = vec![entry("x", 1, 5_000, 0), entry("y", 1, 0, 0), entry("z", 1, 0, 0)];
+        all[1].taken = Some(loader::local_secs(9_000));
+        all[2].taken = Some(loader::local_secs(1_000));
+        assert_eq!(names(&sort_filter(&all, SortKey::Taken, false, 0)), ["z", "x", "y"]);
     }
 
     #[test]

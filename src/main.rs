@@ -2,11 +2,18 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod clipboard;
+mod dupes;
+mod archive;
+mod exifedit;
+mod fileops;
 mod catalog;
 mod decode;
 mod loader;
 mod meta;
 mod scan;
+#[cfg(windows)]
+mod wic;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -77,6 +84,23 @@ fn main() -> Result<()> {
                 for (key, value) in meta::read_exif(&path) {
                     println!("{key}：{value}");
                 }
+                return Ok(());
+            }
+            // 除錯用（不列在說明裡）：把解碼結果存成 PNG，`--thumb` 改走縮圖路徑
+            "--render" | "--thumb" => {
+                let (Some(file), Some(out)) = (args.get(1), args.get(2)) else {
+                    bail!("{first} <影像檔> <輸出.png>");
+                };
+                let started = std::time::Instant::now();
+                let (img, orig) = if first == "--thumb" {
+                    decode::decode_for_thumb(&absolute(file), loader::THUMB_SIDE)?
+                } else {
+                    let img = decode::decode(&absolute(file))?;
+                    let orig = (img.width(), img.height());
+                    (img, orig)
+                };
+                println!("原圖 {} x {}，輸出 {} x {}，{:?}", orig.0, orig.1, img.width(), img.height(), started.elapsed());
+                img.to_rgba8().save(out)?;
                 return Ok(());
             }
             "--stats" => {
