@@ -1436,6 +1436,7 @@ impl App {
         let (done, failed): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| std::fs::remove_dir(p).is_ok());
         if !done.is_empty() {
             self.status = format!("已刪除 {} 個空資料夾", done.len());
+            self.after_removed(&done, Removal::Permanent, Vec::new());
             self.forget_deleted(&done);
         }
         if !failed.is_empty() {
@@ -1544,6 +1545,8 @@ impl App {
         let moved = if let Undo::Moved(list) = &op { list.clone() } else { Vec::new() };
         // 失敗時放回去，解除鎖定後還能再按一次
         let retry = (op.clone(), ratings.clone());
+        // 只有暫時性的錯誤（檔案被鎖住、權限不足）才留著重試；找不到之類永遠不會成功的就丟掉，
+        // 免得卡在最上面，更早的操作都復原不了
         match op.revert() {
             Ok(_) => {
                 // 評等與縮圖跟著搬回去；刪除前的評等補回來
@@ -1556,8 +1559,13 @@ impl App {
                 self.status = format!("已復原：{what}");
             }
             Err(e) => {
-                self.status = format!("無法復原「{what}」：{e:#}");
-                self.undo.push(retry);
+                if fileops::is_transient(&e) {
+                    self.status = format!("無法復原「{what}」：{e:#}（檔案可能被其他程式使用中，稍後再按一次 Ctrl+Z）");
+                    self.undo.push(retry);
+                } else {
+                    self.status = format!("無法復原「{what}」，已略過這一筆：{e:#}");
+                    retry.0.discard();
+                }
             }
         }
         self.tree_children.clear();
@@ -1623,7 +1631,7 @@ impl App {
         self.status = if errors.is_empty() {
             format!("已{} {count} 個檔案到 {}", mode.verb(), dest.display())
         } else {
-            format!("{}了 {count} 個，{} 個失敗：{}", mode.verb(), errors.len(), errors.join("；"))
+            format!("{}了 {count} 個，{} 個沒有{}：{}", mode.verb(), errors.len(), mode.verb(), errors.join("；"))
         };
         if mode == Transfer::Move && self.mode == Mode::View && count > 0 {
             // 正在看的那張搬走了，留在檢視模式看下一張

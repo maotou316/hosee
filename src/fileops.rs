@@ -255,6 +255,14 @@ pub fn apply_moves(plan: &[(PathBuf, PathBuf)]) -> Result<()> {
     Ok(())
 }
 
+/// 是不是過一下再試就可能成功的錯誤（檔案被鎖住、權限不足）。
+pub fn is_transient(e: &anyhow::Error) -> bool {
+    // 32：檔案被其他程式使用中；33：檔案的一部分被鎖住
+    e.chain().filter_map(|c| c.downcast_ref::<std::io::Error>()).any(|io| {
+        io.kind() == std::io::ErrorKind::PermissionDenied || matches!(io.raw_os_error(), Some(32 | 33))
+    })
+}
+
 /// 從資源回收筒把這些檔案還原到原處（同一路徑刪過好幾次的話取最後刪的那個）。
 pub fn restore_from_trash(paths: &[PathBuf]) -> Result<()> {
     let items = trash::os_limited::list().context("讀不到資源回收筒")?;
@@ -496,5 +504,14 @@ mod tests {
         assert!(r.touches(Path::new("C:/p/a.jpg")) && r.touches(Path::new("C:/p")));
         assert!(!r.touches(Path::new("C:/q")));
         assert!(!Undo::Trashed(vec![PathBuf::from("C:/p/a.jpg")]).touches(Path::new("C:/p/a.jpg")));
+    }
+
+    #[test]
+    fn 暫時性錯誤才重試() {
+        let locked = anyhow::Error::from(std::io::Error::from_raw_os_error(32)).context("無法還原");
+        assert!(is_transient(&locked));
+        assert!(!is_transient(&anyhow::anyhow!("資源回收筒裡找不到 a.jpg")));
+        let missing = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(!is_transient(&missing));
     }
 }

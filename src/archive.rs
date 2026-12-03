@@ -81,7 +81,8 @@ fn read_inner(archive: &Path, inner: &str) -> Result<Vec<u8>> {
     let entry = zip.by_index(index)?;
     // 壓縮炸彈防護：宣稱的大小不可信（可以謊報大或謊報小），依實際解出的量擋，
     // 預先配置的容量也設上限，免得謊報大小就先吃掉 1 GB 記憶體
-    const LIMIT: u64 = 1 << 30;
+    // 漫畫、相片單頁再大也不會超過 256 MB；縮圖執行緒會平行讀，上限壓低免得吃光記憶體
+    const LIMIT: u64 = 256 << 20;
     anyhow::ensure!(entry.size() <= LIMIT, "{inner} 太大");
     let mut buf = Vec::with_capacity(entry.size().min(64 << 20) as usize);
     entry.take(LIMIT + 1).read_to_end(&mut buf)?;

@@ -526,7 +526,14 @@ pub fn rotate_file(path: &Path, quarter_turns: u8) -> Result<()> {
         if let Some(icc) = png_icc(&bytes) {
             let _ = image::ImageEncoder::set_icc_profile(&mut encoder, icc);
         }
+        let icc = png_icc(&bytes).is_some();
         img.write_with_encoder(encoder)?;
+        // 色彩與解析度、文字說明區塊照抄（有色彩描述檔時 sRGB 不能並存）
+        let mut kinds: Vec<&[u8; 4]> = vec![b"gAMA", b"cHRM", b"pHYs", b"tEXt", b"iTXt", b"zTXt"];
+        if !icc {
+            kinds.push(b"sRGB");
+        }
+        let buf = png_copy_chunks(&bytes, buf, &kinds);
         match source_exif(path).and_then(|t| exifedit::set_orientation(&t, 1).ok()).and_then(|t| exifedit::strip_thumbnail(&t).ok()) {
             Some(tiff) => exifedit::png_set_exif(&buf, &tiff)?,
             None => buf,
@@ -548,6 +555,34 @@ fn png_has_chunk(png: &[u8], kind: &[u8; 4]) -> bool {
         at = at.saturating_add(12).saturating_add(len);
     }
     false
+}
+
+/// 把 `src` 裡這幾種區塊照抄到 `out` 的第一個 IDAT 之前（`out` 已有的同種區塊不重複放）。
+fn png_copy_chunks(src: &[u8], out: Vec<u8>, kinds: &[&[u8; 4]]) -> Vec<u8> {
+    let chunks = |png: &[u8]| -> Vec<(usize, usize, [u8; 4])> {
+        let mut list = Vec::new();
+        let mut at = 8;
+        while at + 12 <= png.len() {
+            let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+            let end = at.saturating_add(12).saturating_add(len);
+            if end > png.len() {
+                break;
+            }
+            list.push((at, end, png[at + 4..at + 8].try_into().unwrap()));
+            at = end;
+        }
+        list
+    };
+    let have: Vec<[u8; 4]> = chunks(&out).iter().map(|c| c.2).collect();
+    let extra: Vec<u8> = chunks(src)
+        .into_iter()
+        .filter(|(_, _, kind)| kinds.contains(&kind) && (kind.starts_with(b"t") || kind.starts_with(b"i") || kind.starts_with(b"z") || !have.contains(kind)))
+        .flat_map(|(start, end, _)| src[start..end].to_vec())
+        .collect();
+    match chunks(&out).iter().find(|c| &c.2 == b"IDAT") {
+        Some(&(idat, _, _)) if !extra.is_empty() => [&out[..idat], &extra[..], &out[idat..]].concat(),
+        _ => out,
+    }
 }
 
 /// PNG 的色彩描述檔。
@@ -829,11 +864,19 @@ mod tests {
         let mut buf = Vec::new();
         DynamicImage::ImageRgb8(RgbImage::from_pixel(40, 20, Rgb([10, 200, 30]))).write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png).unwrap();
         let tiff = crate::exifedit::minimal(1);
-        std::fs::write(&png, crate::exifedit::png_set_exif(&buf, &tiff).unwrap()).unwrap();
+        let with_exif = crate::exifedit::png_set_exif(&buf, &tiff).unwrap();
+        // 加一個文字區塊（tEXt：Comment hi）
+        let text = b"Comment hi";
+        let chunk = [&(text.len() as u32).to_be_bytes()[..], b"tEXt", text, &0u32.to_be_bytes()].concat();
+        let at = with_exif.windows(4).position(|w| w == b"IDAT").unwrap() - 4;
+        let src = [&with_exif[..at], &chunk[..], &with_exif[at..]].concat();
+        std::fs::write(&png, &src).unwrap();
         rotate_file(&png, 1).unwrap();
         let img = decode(&png).unwrap();
         assert_eq!((img.width(), img.height()), (20, 40));
-        assert!(png_has_chunk(&std::fs::read(&png).unwrap(), b"eXIf"), "EXIF 要留著");
+        let saved = std::fs::read(&png).unwrap();
+        assert!(png_has_chunk(&saved, b"eXIf"), "EXIF 要留著");
+        assert!(png_has_chunk(&saved, b"tEXt"), "文字區塊要留著");
         // 動畫 PNG
         let mut apng = buf.clone();
         let idat = apng.windows(4).position(|w| w == b"IDAT").unwrap() - 4;
