@@ -439,6 +439,8 @@ pub struct App {
     /// 上一格 V 鍵是不是按著（偵測 Ctrl+V 剛按下的那一格）
     /// 這一格有沒有按 Ctrl+V（訊息攔截來的，每格開頭取一次）
     paste_key: bool,
+    /// 復原堆疊最上面那筆剛才復原失敗過（記堆疊深度）；同一筆再失敗一次就略過它
+    undo_failed_at: Option<usize>,
 }
 
 // ───────────────────────── 純函式 ─────────────────────────
@@ -831,6 +833,7 @@ impl App {
             watch_rx: None,
             watch_dirty: None,
             paste_key: false,
+            undo_failed_at: None,
         };
         app.sort = SortKey::ALL.into_iter().find(|k| app.catalog.get_config("sort").as_deref() == Some(k.config())).unwrap_or(SortKey::Name);
         app.sort_desc = app.catalog.get_config("sort_desc").as_deref() == Some("1");
@@ -1528,6 +1531,7 @@ impl App {
     }
 
     fn undo_push_with(&mut self, op: Undo, ratings: Vec<(PathBuf, u8)>) {
+        self.undo_failed_at = None;
         self.undo.push((op, ratings));
         if self.undo.len() > MAX_UNDO {
             let (old, _) = self.undo.remove(0);
@@ -1543,8 +1547,12 @@ impl App {
         };
         let what = op.describe();
         let moved = if let Undo::Moved(list) = &op { list.clone() } else { Vec::new() };
-        // 失敗時不丟（旋轉存回的備份可能是原檔唯一的一份），改放到堆疊最底下：
-        // 更早的操作照樣能復原，這一筆排到最後還能再試
+        // 失敗時照順序處理：第一次失敗留在最上面，再按一次就重試；同一筆連續第二次失敗才略過，
+        // 不會先復原更早的操作再回頭寫這一筆（會亂序）。略過時不刪備份（可能是原檔唯一的一份），
+        // 備份留到視窗關閉才清
+        let depth = self.undo.len();
+        let failed_before = self.undo_failed_at == Some(depth);
+        self.undo_failed_at = None;
         let retry = (op.clone(), ratings.clone());
         match op.revert() {
             Ok(_) => {
@@ -1558,8 +1566,13 @@ impl App {
                 self.status = format!("已復原：{what}");
             }
             Err(e) => {
-                self.status = format!("無法復原「{what}」：{e:#}（這一筆先跳過，其他操作復原完會再輪到它）");
-                self.undo.insert(0, retry);
+                if failed_before {
+                    self.status = format!("還是無法復原「{what}」，已略過這一筆，再按 Ctrl+Z 會復原更早的操作：{e:#}");
+                } else {
+                    self.status = format!("無法復原「{what}」：{e:#}（排除原因後再按一次 Ctrl+Z 重試；再失敗就略過這一筆）");
+                    self.undo.push(retry);
+                    self.undo_failed_at = Some(depth);
+                }
             }
         }
         self.tree_children.clear();
@@ -3838,6 +3851,57 @@ mod gui_tests {
         h.step();
         assert_eq!(h.state().dir, dir);
 
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn 復原失敗_第一次保留_第二次略過_不亂序() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = sample_dir("undofail");
+        let mut h = harness(&dir, "undofail");
+        wait(&mut h, "縮圖", thumbs_ready);
+        // 先改名 a.jpg → c.jpg，再旋轉存回 c.jpg
+        let a = index_of(h.state(), "a.jpg");
+        let pos = cell_center(h.state(), a);
+        click(&mut h, pos);
+        h.press_key(Key::F2);
+        h.step();
+        h.state_mut().rename.as_mut().unwrap().text = "c.jpg".to_owned();
+        h.press_key(Key::Enter);
+        h.step();
+        assert!(dir.join("c.jpg").exists());
+        let c = index_of(h.state(), "c.jpg") - h.state().subdirs.len();
+        let ctx = h.ctx.clone();
+        h.state_mut().show_image(&ctx, c);
+        wait(&mut h, "全圖", |app| matches!(app.fulls.get(&app.files[app.view_idx].path), Some(FullSlot::Ready { .. })));
+        h.press_key(Key::R);
+        h.step();
+        h.press_key_modifiers(egui::Modifiers::CTRL, Key::S);
+        h.step();
+        assert_eq!(h.state().undo.len(), 2, "{}", h.state().status);
+        // 鎖住 c.jpg（不讓別人寫），復原旋轉會失敗
+        // 存回後背景還在重建縮圖、開著這個檔案，等它讀完再鎖
+        let lock = (0..300)
+            .find_map(|_| {
+                h.step();
+                std::thread::sleep(Duration::from_millis(20));
+                std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("c.jpg")).ok()
+            })
+            .expect("鎖不到 c.jpg");
+        h.press_key_modifiers(egui::Modifiers::CTRL, Key::Z);
+        h.step();
+        assert_eq!(h.state().undo.len(), 2, "第一次失敗留在最上面：{}", h.state().status);
+        h.press_key_modifiers(egui::Modifiers::CTRL, Key::Z);
+        h.step();
+        assert_eq!(h.state().undo.len(), 1, "第二次失敗就略過：{}", h.state().status);
+        assert!(dir.join("c.jpg").exists() && !dir.join("a.jpg").exists(), "略過時不能順便動到更早的操作");
+        drop(lock);
+        // 再按一次才復原改名
+        h.press_key_modifiers(egui::Modifiers::CTRL, Key::Z);
+        h.step();
+        assert!(dir.join("a.jpg").exists() && !dir.join("c.jpg").exists(), "{}", h.state().status);
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
     }
