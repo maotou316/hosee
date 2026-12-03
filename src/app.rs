@@ -582,6 +582,10 @@ impl App {
             Some(p) => index_of(&self.files, &p),
             None => self.sel.filter(|&i| i < base),
         };
+        // 焦點那張被篩掉了，但還有別張選著：焦點移到剩下的第一張
+        if self.sel.is_none() {
+            self.sel = self.picked.first().copied();
+        }
         self.scroll_to_sel = true;
     }
 
