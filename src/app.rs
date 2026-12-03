@@ -815,6 +815,23 @@ impl App {
 
     /// 已刪掉的項目從清單、快取移除，並選取補上來的那格。
     fn forget_deleted(&mut self, paths: &[PathBuf]) {
+        // 左側樹狀列下次展開時重讀：被刪項目的上層，以及被刪資料夾（含底下各層）的快取
+        for path in paths {
+            if let Some(parent) = path.parent() {
+                self.tree_children.remove(parent);
+            }
+        }
+        self.tree_children.retain(|k, _| !paths.iter().any(|g| k.starts_with(g)));
+        // 確認框開著時切進了要刪的資料夾：退到還在的上層
+        if let Some(deleted) = paths.iter().find(|g| self.dir.starts_with(g)) {
+            if let Some(parent) = deleted.parent().map(Path::to_path_buf) {
+                // load_dir 會清掉狀態列，保留剛寫好的刪除結果
+                let status = std::mem::take(&mut self.status);
+                self.load_dir(&parent);
+                self.status = status;
+                return;
+            }
+        }
         let gone: HashSet<&PathBuf> = paths.iter().collect();
         // 刪掉的第一格位置，刪完後選它後面補上來的那格
         let first = self
@@ -823,16 +840,10 @@ impl App {
             .chain(self.files.iter().map(|f| &f.path))
             .position(|p| gone.contains(p))
             .unwrap_or(0);
-        let dirs_before = self.subdirs.len();
         self.subdirs.retain(|d| !gone.contains(d));
         self.empty_dirs.retain(|d| !gone.contains(d));
         self.all_files.retain(|f| !gone.contains(&f.path));
         self.files.retain(|f| !gone.contains(&f.path));
-        if self.subdirs.len() != dirs_before {
-            // 左側樹狀列下次展開時重讀：目前目錄，以及被刪資料夾（含底下各層）的快取
-            self.tree_children.remove(&self.dir);
-            self.tree_children.retain(|k, _| !paths.iter().any(|g| k.starts_with(g)));
-        }
         for path in paths {
             let _ = self.catalog.remove(path);
             self.thumbs.remove(path);
