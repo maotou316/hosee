@@ -89,6 +89,8 @@ pub struct FileEntry {
     pub rating: u8,
     /// 拍攝時間（當地時間秒數）；None 是還沒讀或沒有 EXIF
     pub taken: Option<i64>,
+    /// 拍攝時間讀過了（`taken` 是 None 就表示沒有 EXIF），不必再讀
+    pub taken_known: bool,
 }
 
 impl FileEntry {
@@ -839,7 +841,7 @@ impl App {
             .map(|v| v.lines().map(PathBuf::from).filter(|p| p.is_dir()).collect())
             .unwrap_or_default();
         // 上次留下的復原備份已經用不到了
-        let _ = std::fs::remove_dir_all(fileops::backup_dir());
+        fileops::clean_stale_backups();
 
         match start {
             Some(path) if archive::is_archive(&path) => app.load_dir(&path),
@@ -863,7 +865,8 @@ impl App {
             let mtime = std::fs::metadata(dir).map(|m| mtime_secs(&m)).unwrap_or(0);
             for entry in entries {
                 let path = entry.inner.split('/').fold(dir.to_path_buf(), |p, part| p.join(part));
-                listing.files.push(FileEntry { path, name: entry.inner, size: entry.size, mtime, rating: 0, taken: None });
+                // 壓縮檔內的圖不讀 EXIF（每次都要整個解出來），依拍攝日期排序時用修改時間
+                listing.files.push(FileEntry { path, name: entry.inner, size: entry.size, mtime, rating: 0, taken: None, taken_known: true });
             }
             return Ok(listing);
         }
@@ -886,8 +889,10 @@ impl App {
                 let key = name.to_lowercase();
                 let rating = ratings.get(&key).copied().unwrap_or(0);
                 let (size, mtime) = (md.len(), mtime_secs(&md));
-                let taken = taken.get(&key).filter(|t| t.size == size && t.mtime == mtime).and_then(|t| t.value);
-                listing.files.push(FileEntry { path, name, size, mtime, rating, taken });
+                let cached = taken.get(&key).filter(|t| t.size == size && t.mtime == mtime);
+                let taken_known = cached.is_some();
+                let taken = cached.and_then(|t| t.value);
+                listing.files.push(FileEntry { path, name, size, mtime, rating, taken, taken_known });
             } else {
                 listing.other_files.0 += 1;
                 listing.other_files.1 += md.len();
@@ -956,7 +961,7 @@ impl App {
         if self.sort != SortKey::Taken {
             return;
         }
-        let missing: Vec<usize> = (0..self.all_files.len()).filter(|&i| self.all_files[i].taken.is_none()).collect();
+        let missing: Vec<usize> = (0..self.all_files.len()).filter(|&i| !self.all_files[i].taken_known).collect();
         if missing.is_empty() {
             return;
         }
@@ -981,12 +986,21 @@ impl App {
         });
         for (i, taken) in found.into_inner().unwrap() {
             self.all_files[i].taken = taken;
+            self.all_files[i].taken_known = true;
         }
     }
 
     /// 重新讀目前的資料夾，但保留選取、捲動位置、檢視中的那張與還能用的縮圖（自動更新、檔案操作之後用）。
     fn refresh_dir(&mut self, ctx: &egui::Context) {
-        let Ok(Listing { subdirs, files, other_files, hidden_dirs }) = self.read_listing(&self.dir.clone()) else {
+        let listing = self.read_listing(&self.dir.clone());
+        let Ok(Listing { subdirs, files, other_files, hidden_dirs }) = listing else {
+            // 只是暫時讀不到（例如網路磁碟斷線）：留在原地，下次重新整理再試
+            if self.dir.exists() {
+                if let Err(e) = listing {
+                    self.status = format!("無法重新讀取資料夾：{e}");
+                }
+                return;
+            }
             // 資料夾本身不見了：退回上一層還在的資料夾
             if let Some(parent) = self.dir.ancestors().skip(1).find(|p| p.is_dir()).map(Path::to_path_buf) {
                 if self.mode == Mode::View {
@@ -1282,8 +1296,12 @@ impl App {
                 return;
             }
         };
+        let before = loader::fingerprint(&file.path).ok();
         match decode::rotate_file(&file.path, self.rotation) {
             Ok(()) => {
+                if let Some(before) = before {
+                    fileops::bump_stamp_if_same(&file.path, before);
+                }
                 self.push_undo(Undo::Replaced { path: file.path.clone(), backup });
                 self.rotation = 0;
                 self.crop = CropState::default();
@@ -1379,18 +1397,37 @@ impl App {
         }
         let ratings = self.ratings_of(&paths);
         if let Err(e) = remove_paths(&paths, how) {
-            // 可能只刪了一部分，重讀資料夾才知道還剩哪些
+            // 可能只刪了一部分：已經進回收筒的那些照樣能復原，重讀資料夾才知道還剩哪些
+            let gone: Vec<PathBuf> = paths.iter().filter(|p| !p.exists()).cloned().collect();
             let dir = self.dir.clone();
             self.tree_children.remove(&dir);
             self.load_dir(&dir);
             self.status = format!("刪除失敗：{e}");
+            if !gone.is_empty() {
+                self.status += &format!("；其中 {} 個已經{}{}", gone.len(), removed_word(how), undo_hint(how));
+                self.after_removed(&gone, how, ratings);
+            }
             return;
         }
         self.status = format!("已將 {} 個項目{}{}", paths.len(), removed_word(how), undo_hint(how));
-        if how == Removal::Trash {
-            self.undo_push_with(Undo::Trashed(paths.clone()), ratings);
-        }
+        self.after_removed(&paths, how, ratings);
         self.forget_deleted(&paths);
+    }
+
+    /// 刪除之後的復原紀錄：進回收筒的記下來可以還原；永久刪除的把會寫回這些路徑的舊紀錄丟掉，
+    /// 免得 Ctrl+Z 把永久刪除的檔案又變回來。
+    fn after_removed(&mut self, paths: &[PathBuf], how: Removal, ratings: Vec<(PathBuf, u8)>) {
+        match how {
+            Removal::Trash => self.undo_push_with(Undo::Trashed(paths.to_vec()), ratings),
+            Removal::Permanent => {
+                let (stale, keep): (Vec<_>, Vec<_>) =
+                    std::mem::take(&mut self.undo).into_iter().partition(|(op, _)| paths.iter().any(|p| op.touches(p)));
+                self.undo = keep;
+                for (op, _) in stale {
+                    op.discard();
+                }
+            }
+        }
     }
 
     /// 免確認刪空資料夾：用 `remove_dir`，資料夾在這之間被放進東西就會失敗，不會連內容一起刪。
@@ -1457,9 +1494,7 @@ impl App {
             self.status = format!("刪除失敗：{e}");
             return;
         }
-        if how == Removal::Trash {
-            self.undo_push_with(Undo::Trashed(vec![path.clone()]), ratings);
-        }
+        self.after_removed(std::slice::from_ref(&path), how, ratings);
         let _ = self.catalog.remove(&path);
         let was_view = self.mode == Mode::View;
         let index = self.files.iter().position(|f| f.path == path).unwrap_or(0);
@@ -1507,6 +1542,8 @@ impl App {
         };
         let what = op.describe();
         let moved = if let Undo::Moved(list) = &op { list.clone() } else { Vec::new() };
+        // 失敗時放回去，解除鎖定後還能再按一次
+        let retry = (op.clone(), ratings.clone());
         match op.revert() {
             Ok(_) => {
                 // 評等與縮圖跟著搬回去；刪除前的評等補回來
@@ -1518,7 +1555,10 @@ impl App {
                 }
                 self.status = format!("已復原：{what}");
             }
-            Err(e) => self.status = format!("無法復原「{what}」：{e:#}"),
+            Err(e) => {
+                self.status = format!("無法復原「{what}」：{e:#}");
+                self.undo.push(retry);
+            }
         }
         self.tree_children.clear();
         self.refresh_dir(ctx);
@@ -1716,17 +1756,28 @@ impl App {
             return;
         }
         match crate::clipboard::get() {
-            Ok(crate::clipboard::Content::Files(paths)) => {
+            Ok(crate::clipboard::Content::Files { paths, cut }) => {
+                // 檔案總管「剪下」的要搬過來，不是多複製一份
+                let mode = if cut { Transfer::Move } else { Transfer::Copy };
                 let dir = self.dir.clone();
-                let (done, errors) = fileops::transfer(&paths, &dir, Transfer::Copy, &|_| None);
-                let created: Vec<PathBuf> = done.into_iter().map(|(_, to)| to).collect();
+                let (done, errors) = fileops::transfer(&paths, &dir, mode, &|_| None);
+                let created: Vec<PathBuf> = done.iter().map(|(_, to)| to.clone()).collect();
                 self.status = if errors.is_empty() {
                     format!("已貼上 {} 個檔案", created.len())
                 } else {
-                    format!("貼上 {} 個，{} 個失敗：{}", created.len(), errors.len(), errors.join("；"))
+                    format!("貼上 {} 個，{} 個沒有貼上：{}", created.len(), errors.len(), errors.join("；"))
                 };
-                if !created.is_empty() {
-                    self.push_undo(Undo::Created(created.clone()));
+                if !done.is_empty() {
+                    if cut {
+                        for (from, to) in &done {
+                            let _ = self.catalog.rename(from, to);
+                        }
+                        // 跟檔案總管一樣，剪下的貼過一次就清掉
+                        let _ = crate::clipboard::clear_all();
+                        self.push_undo(Undo::Moved(done));
+                    } else {
+                        self.push_undo(Undo::Created(created.clone()));
+                    }
                 }
                 self.refresh_dir(ctx);
                 self.select_paths(&created);
@@ -2084,6 +2135,9 @@ impl App {
 
     /// 在左側樹狀列按刪除鍵：刪掉目前所在的資料夾（磁碟根目錄不刪），刪完退到上層。
     fn delete_current_dir(&mut self, permanent: bool) {
+        if self.refuse_in_archive() {
+            return;
+        }
         let dir = self.dir.clone();
         if dir.parent().is_none() {
             self.status = "磁碟根目錄不能刪除".to_owned();
@@ -3244,6 +3298,13 @@ impl App {
 
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        // 視窗關了就用不到復原了，清掉這個視窗的備份
+        let _ = std::fs::remove_dir_all(fileops::backup_dir());
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_no += 1;
@@ -3307,7 +3368,7 @@ mod tests {
     use super::*;
 
     fn entry(name: &str, size: u64, mtime: i64, rating: u8) -> FileEntry {
-        FileEntry { path: PathBuf::from(name), name: name.to_owned(), size, mtime, rating, taken: None }
+        FileEntry { path: PathBuf::from(name), name: name.to_owned(), size, mtime, rating, taken: None, taken_known: false }
     }
 
     fn names(list: &[FileEntry]) -> Vec<&str> {
@@ -3794,7 +3855,7 @@ mod gui_tests {
         h.step();
         println!("status: {}", h.state().status);
         match crate::clipboard::get() {
-            Ok(crate::clipboard::Content::Files(f)) => println!("clipboard files {f:?}"),
+            Ok(crate::clipboard::Content::Files { paths, .. }) => println!("clipboard files {paths:?}"),
             Ok(_) => println!("clipboard: other"),
             Err(e) => println!("err {e:#}"),
         }

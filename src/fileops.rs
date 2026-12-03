@@ -74,6 +74,17 @@ impl Undo {
         }
     }
 
+    /// 這筆紀錄復原時會寫到 `gone`（或它底下）的路徑嗎？永久刪除後要把這種紀錄丟掉，
+    /// 免得復原時把已經永久刪除的檔案又變回來。
+    pub fn touches(&self, gone: &Path) -> bool {
+        match self {
+            Undo::Moved(list) => list.iter().any(|(from, to)| from.starts_with(gone) || to.starts_with(gone)),
+            Undo::Created(list) => list.iter().any(|p| p.starts_with(gone)),
+            Undo::Trashed(_) => false,
+            Undo::Replaced { path, .. } => path.starts_with(gone),
+        }
+    }
+
     /// 這筆紀錄不再需要時（被擠出復原堆疊），清掉它留下的備份檔。
     pub fn discard(&self) {
         if let Undo::Replaced { backup, .. } = self {
@@ -131,6 +142,7 @@ pub fn transfer(
     let mut taken = HashSet::new();
     for src in paths {
         if mode == Transfer::Move && src.parent().is_some_and(|p| same_path(p, dest_dir)) {
+            errors.push(format!("{}：已經在這個資料夾裡", file_name(src)));
             continue;
         }
         let dest = unique_dest(dest_dir, &file_name(src), &taken);
@@ -210,10 +222,19 @@ pub fn plan_rename(inputs: &[RenameInput], template: &str, start: u32, digits: u
 /// 這樣 a→b、b→a 這種互換也能成功；中途失敗會盡量還原。
 pub fn apply_moves(plan: &[(PathBuf, PathBuf)]) -> Result<()> {
     let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+    // 還原也要分兩段：先把已經改好的搬回暫時檔名，再全部搬回原名；
+    // 否則 a↔b 互換到一半時，搬回 b 會蓋掉還沒搬走的那個檔案。目標已經有檔案就不動，寧可留著暫時檔
     let rollback = |staged: &[(PathBuf, PathBuf, PathBuf)], finished: usize| {
-        for (i, (from, tmp, to)) in staged.iter().enumerate().rev() {
-            let at = if i < finished { to } else { tmp };
-            let _ = move_one(at, from);
+        let safe_move = |from: &Path, to: &Path| {
+            if !to.exists() {
+                let _ = move_one(from, to);
+            }
+        };
+        for (_, tmp, to) in staged[..finished].iter().rev() {
+            safe_move(to, tmp);
+        }
+        for (from, tmp, _) in staged.iter().rev() {
+            safe_move(tmp, from);
         }
     };
     for (n, (from, to)) in plan.iter().enumerate() {
@@ -249,9 +270,41 @@ pub fn restore_from_trash(paths: &[PathBuf]) -> Result<()> {
     trash::os_limited::restore_all(chosen).map_err(|e| anyhow::anyhow!("還原失敗：{e}"))
 }
 
-/// 覆寫前的備份放這裡，給復原用；程式啟動時清掉上次留下的。
+/// 覆寫前的備份放這裡，給復原用。每個執行中的視窗各用一個子資料夾（以行程編號命名），
+/// 開新視窗不會清到別的視窗還要用的備份；視窗關掉時清掉自己的。
 pub fn backup_dir() -> PathBuf {
+    backup_root().join(std::process::id().to_string())
+}
+
+fn backup_root() -> PathBuf {
     crate::catalog::Catalog::default_path().with_file_name("undo")
+}
+
+/// 清掉當掉或強制結束的視窗留下、超過一週沒動的備份。
+pub fn clean_stale_backups() {
+    let week = std::time::Duration::from_secs(7 * 24 * 3600);
+    let own = backup_dir();
+    for entry in std::fs::read_dir(backup_root()).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > week);
+        if old && path != own {
+            let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+        }
+    }
+}
+
+/// 改寫檔案後（大小沒變、又在同一秒內）把修改時間往後推一秒，
+/// 讓以（大小, 修改秒數）比對的縮圖快取看得出檔案換了內容。
+pub fn bump_stamp_if_same(path: &Path, before: (u64, i64)) {
+    let Ok(md) = std::fs::metadata(path) else { return };
+    let secs = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+    if (md.len(), secs) != before {
+        return;
+    }
+    let later = std::time::UNIX_EPOCH + std::time::Duration::from_secs((before.1 + 1).max(0) as u64);
+    if let Ok(file) = std::fs::File::options().write(true).open(path) {
+        let _ = file.set_modified(later);
+    }
 }
 
 pub fn make_backup(path: &Path) -> Result<PathBuf> {
@@ -326,9 +379,9 @@ mod tests {
         Undo::Moved(done).revert().unwrap();
         assert!(src.join("b.jpg").exists() && !dst.join("b.jpg").exists());
 
-        // 移到原本的資料夾什麼都不做
+        // 移到原本的資料夾什麼都不做，但要說明原因
         let (done, errors) = transfer(&[src.join("b.jpg")], &src, Transfer::Move, &none);
-        assert!(done.is_empty() && errors.is_empty());
+        assert!(done.is_empty() && errors.len() == 1 && errors[0].contains("已經在"));
         // 來源不存在要回錯誤，不能當掉
         let (_, errors) = transfer(&[src.join("zzz.jpg")], &dst, Transfer::Copy, &none);
         assert_eq!(errors.len(), 1);
@@ -399,5 +452,49 @@ mod tests {
         assert_eq!(std::fs::read(&f).unwrap(), b"before");
         assert!(!backup.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 互換改名做到一半失敗_還原後兩個檔案都在() {
+        let dir = temp_dir("swapfail");
+        std::fs::write(dir.join("a.jpg"), "A").unwrap();
+        std::fs::write(dir.join("b.jpg"), "B").unwrap();
+        std::fs::write(dir.join("c.jpg"), "C").unwrap();
+        // a↔b 互換做完後，c 要搬到不存在的資料夾而失敗
+        let plan = vec![
+            (dir.join("a.jpg"), dir.join("b.jpg")),
+            (dir.join("b.jpg"), dir.join("a.jpg")),
+            (dir.join("c.jpg"), dir.join("沒有這個資料夾").join("c.jpg")),
+        ];
+        assert!(apply_moves(&plan).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("a.jpg")).unwrap(), "A");
+        assert_eq!(std::fs::read_to_string(dir.join("b.jpg")).unwrap(), "B");
+        assert_eq!(std::fs::read_to_string(dir.join("c.jpg")).unwrap(), "C");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "不留暫時檔");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 同一秒內改寫_修改時間往後推() {
+        let dir = temp_dir("stamp");
+        let f = dir.join("x.jpg");
+        std::fs::write(&f, "1234").unwrap();
+        let stamp = |p: &Path| {
+            let md = std::fs::metadata(p).unwrap();
+            (md.len(), md.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64)
+        };
+        let before = stamp(&f);
+        std::fs::write(&f, "5678").unwrap();
+        bump_stamp_if_same(&f, before);
+        assert_ne!(stamp(&f), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 永久刪除會用到的路徑判斷() {
+        let r = Undo::Replaced { path: PathBuf::from("C:/p/a.jpg"), backup: PathBuf::from("C:/b") };
+        assert!(r.touches(Path::new("C:/p/a.jpg")) && r.touches(Path::new("C:/p")));
+        assert!(!r.touches(Path::new("C:/q")));
+        assert!(!Undo::Trashed(vec![PathBuf::from("C:/p/a.jpg")]).touches(Path::new("C:/p/a.jpg")));
     }
 }

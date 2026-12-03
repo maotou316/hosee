@@ -78,11 +78,14 @@ fn read_inner(archive: &Path, inner: &str) -> Result<Vec<u8>> {
             .find(|&i| zip.name_for_index(i).is_some_and(|n| n.is_ok_and(|n| n.replace('\\', "/") == inner)))
             .with_context(|| format!("壓縮檔裡沒有 {inner}"))?,
     };
-    let mut entry = zip.by_index(index)?;
-    // 壓縮炸彈防護：宣稱的大小超過 1 GB 就不讀
-    anyhow::ensure!(entry.size() <= 1 << 30, "{inner} 太大");
-    let mut buf = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut buf)?;
+    let entry = zip.by_index(index)?;
+    // 壓縮炸彈防護：宣稱的大小不可信（可以謊報大或謊報小），依實際解出的量擋，
+    // 預先配置的容量也設上限，免得謊報大小就先吃掉 1 GB 記憶體
+    const LIMIT: u64 = 1 << 30;
+    anyhow::ensure!(entry.size() <= LIMIT, "{inner} 太大");
+    let mut buf = Vec::with_capacity(entry.size().min(64 << 20) as usize);
+    entry.take(LIMIT + 1).read_to_end(&mut buf)?;
+    anyhow::ensure!(buf.len() as u64 <= LIMIT, "{inner} 太大");
     Ok(buf)
 }
 

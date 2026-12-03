@@ -490,20 +490,86 @@ pub fn rotate_file(path: &Path, quarter_turns: u8) -> Result<()> {
         crate::fileops::write_replace(path, &exifedit::jpeg_set_exif(&bytes, &tiff)?)?;
         return Ok(());
     }
-    // HEIC、AVIF、RAW 等不能自己編碼的格式：交給 Windows 屬性系統改方向欄位（不重新編碼）
+    // TIFF、HEIC、AVIF、RAW 等：交給 Windows 屬性系統改方向欄位，不重新編碼，其他中繼資料都留著
     #[cfg(windows)]
-    if !WRITABLE.contains(&ext.as_str()) {
+    if !WRITABLE.contains(&ext.as_str()) || matches!(ext.as_str(), "tif" | "tiff") {
         crate::wic::rewrite_orientation(path, |current| exifedit::compose_orientation(current, turns))?;
         return Ok(());
     }
     anyhow::ensure!(WRITABLE.contains(&ext.as_str()), "{} 格式不能存回，請用裁切另存新檔", ext.to_uppercase());
+    // 其餘重新存檔：先確認不會丟掉東西
+    let bytes = std::fs::read(path)?;
+    let animated = match ext.as_str() {
+        "png" => png_has_chunk(&bytes, b"acTL"),
+        "webp" => webp_chunks(&bytes).iter().any(|c| c == b"ANIM"),
+        _ => false,
+    };
+    anyhow::ensure!(!animated, "動畫存回會只剩第一格，請用裁切另存新檔");
+    if ext == "webp" {
+        let chunks = webp_chunks(&bytes);
+        anyhow::ensure!(!chunks.iter().any(|c| c == b"VP8 "), "有失真壓縮的 WebP 重新存檔會變大好幾倍，請用裁切另存新檔");
+        anyhow::ensure!(
+            !chunks.iter().any(|c| c == b"EXIF" || c == b"ICCP" || c == b"XMP "),
+            "這個 WebP 帶有 EXIF 或色彩描述檔，重新存檔會遺失，請用裁切另存新檔"
+        );
+    }
     let img = decode(path)?;
     let img = match turns {
         1 => img.rotate90(),
         2 => img.rotate180(),
         _ => img.rotate270(),
     };
-    crate::fileops::write_replace(path, &encode_as(&img, &ext)?)
+    let out = if ext == "png" {
+        // PNG 帶回色彩描述檔與 EXIF（方向改回正常，像素已經轉好了）
+        let mut buf = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut buf);
+        if let Some(icc) = png_icc(&bytes) {
+            let _ = image::ImageEncoder::set_icc_profile(&mut encoder, icc);
+        }
+        img.write_with_encoder(encoder)?;
+        match source_exif(path).and_then(|t| exifedit::set_orientation(&t, 1).ok()).and_then(|t| exifedit::strip_thumbnail(&t).ok()) {
+            Some(tiff) => exifedit::png_set_exif(&buf, &tiff)?,
+            None => buf,
+        }
+    } else {
+        encode_as(&img, &ext)?
+    };
+    crate::fileops::write_replace(path, &out)
+}
+
+/// PNG 裡有沒有某種區塊。
+fn png_has_chunk(png: &[u8], kind: &[u8; 4]) -> bool {
+    let mut at = 8;
+    while at + 8 <= png.len() {
+        let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+        if &png[at + 4..at + 8] == kind {
+            return true;
+        }
+        at = at.saturating_add(12).saturating_add(len);
+    }
+    false
+}
+
+/// PNG 的色彩描述檔。
+fn png_icc(png: &[u8]) -> Option<Vec<u8>> {
+    use image::ImageDecoder;
+    let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(png)).ok()?;
+    decoder.icc_profile().ok().flatten()
+}
+
+/// WebP（RIFF）裡各區塊的代號。
+fn webp_chunks(webp: &[u8]) -> Vec<[u8; 4]> {
+    let mut out = Vec::new();
+    if webp.len() < 12 || &webp[..4] != b"RIFF" || &webp[8..12] != b"WEBP" {
+        return out;
+    }
+    let mut at = 12;
+    while at + 8 <= webp.len() {
+        out.push(webp[at..at + 4].try_into().unwrap());
+        let len = u32::from_le_bytes(webp[at + 4..at + 8].try_into().unwrap()) as usize;
+        at = at.saturating_add(8).saturating_add(len).saturating_add(len & 1);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -752,6 +818,47 @@ mod tests {
         assert_eq!(orig, (600, 300));
         assert_eq!(thumb.width(), 300);
         assert_eq!(info(&inner).unwrap(), ImageInfo { width: 600, height: 300 });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 旋轉存回_png保留exif_有失真webp與動畫拒絕() {
+        let dir = temp_dir("rotmeta");
+        // PNG：帶 EXIF（方向 1）
+        let png = dir.join("a.png");
+        let mut buf = Vec::new();
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(40, 20, Rgb([10, 200, 30]))).write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png).unwrap();
+        let tiff = crate::exifedit::minimal(1);
+        std::fs::write(&png, crate::exifedit::png_set_exif(&buf, &tiff).unwrap()).unwrap();
+        rotate_file(&png, 1).unwrap();
+        let img = decode(&png).unwrap();
+        assert_eq!((img.width(), img.height()), (20, 40));
+        assert!(png_has_chunk(&std::fs::read(&png).unwrap(), b"eXIf"), "EXIF 要留著");
+        // 動畫 PNG
+        let mut apng = buf.clone();
+        let idat = apng.windows(4).position(|w| w == b"IDAT").unwrap() - 4;
+        let chunk = [&0u32.to_be_bytes()[..], b"acTL", &[0, 0, 0, 0]].concat();
+        apng.splice(idat..idat, chunk);
+        std::fs::write(dir.join("anim.png"), &apng).unwrap();
+        assert!(rotate_file(&dir.join("anim.png"), 1).is_err());
+        // 有失真 WebP（只看區塊代號）
+        let mut webp = b"RIFF    WEBPVP8 ".to_vec();
+        webp.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(dir.join("lossy.webp"), &webp).unwrap();
+        let err = rotate_file(&dir.join("lossy.webp"), 1).unwrap_err().to_string();
+        assert!(err.contains("失真"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn 旋轉存回_tiff交給系統改方向() {
+        let dir = temp_dir("rottiff");
+        let tif = dir.join("a.tif");
+        RgbImage::from_fn(60, 30, |x, _| Rgb([(x * 4) as u8, 0, 0])).save(&tif).unwrap();
+        rotate_file(&tif, 1).unwrap();
+        let img = decode(&tif).unwrap();
+        assert_eq!((img.width(), img.height()), (30, 60));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

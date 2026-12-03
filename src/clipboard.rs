@@ -7,7 +7,8 @@ use anyhow::{Context, Result};
 use image::DynamicImage;
 
 pub enum Content {
-    Files(Vec<PathBuf>),
+    /// 檔案清單；`cut` 表示是在檔案總管「剪下」的，貼上時要移動而不是複製
+    Files { paths: Vec<PathBuf>, cut: bool },
     Image(DynamicImage),
     Empty,
 }
@@ -51,12 +52,27 @@ mod imp {
         Ok(())
     }
 
+    /// 清空剪貼簿（剪下的檔案貼上後，跟檔案總管一樣清掉，免得再貼一次）。
+    pub fn clear_all() -> Result<()> {
+        let _clip = open()?;
+        clear()
+    }
+
     pub fn get() -> Result<Content> {
         let _clip = open()?;
         if raw::is_format_avail(formats::CF_HDROP) {
             let mut paths = Vec::new();
             raw::get_file_list_path(&mut paths).map_err(|e| anyhow::anyhow!("{e}"))?;
-            return Ok(Content::Files(paths));
+            // 檔案總管剪下時會放「Preferred DropEffect」= DROPEFFECT_MOVE（2）
+            let cut = raw::register_format("Preferred DropEffect")
+                .filter(|f| raw::is_format_avail(f.get()))
+                .and_then(|f| {
+                    let mut effect = Vec::new();
+                    raw::get_vec(f.get(), &mut effect).ok()?;
+                    Some(effect.get(..4)?.try_into().map(u32::from_le_bytes).ok()? & 2 != 0)
+                })
+                .unwrap_or(false);
+            return Ok(Content::Files { paths, cut });
         }
         if let Some(format) = raw::register_format("PNG").filter(|f| raw::is_format_avail(f.get())) {
             let mut png = Vec::new();
@@ -88,9 +104,12 @@ mod imp {
     pub fn get() -> Result<Content> {
         Ok(Content::Empty)
     }
+    pub fn clear_all() -> Result<()> {
+        Ok(())
+    }
 }
 
-pub use imp::{get, set_files, set_image};
+pub use imp::{clear_all, get, set_files, set_image};
 
 /// 偵測到 Ctrl+V（剪貼簿不是文字時 egui 收不到事件，改在 Windows 訊息迴圈攔截按鍵）。
 static PASTE_KEY: AtomicBool = AtomicBool::new(false);
@@ -135,7 +154,7 @@ mod tests {
         std::fs::write(&p, b"x").unwrap();
         println!("set_files: {:?}", super::set_files(std::slice::from_ref(&p)).err());
         match super::get() {
-            Ok(super::Content::Files(f)) => println!("get: files {f:?}"),
+            Ok(super::Content::Files { paths, cut }) => println!("get: files {paths:?} cut {cut}"),
             Ok(super::Content::Image(_)) => println!("get: image"),
             Ok(super::Content::Empty) => println!("get: empty"),
             Err(e) => println!("get err: {e:#}"),
@@ -149,7 +168,19 @@ mod tests {
         }
         match super::get() {
             Ok(super::Content::Image(i)) => println!("get: image {}x{}", i.width(), i.height()),
-            Ok(super::Content::Files(f)) => println!("get: files {f:?}"),
+            Ok(super::Content::Files { paths, .. }) => println!("get: files {paths:?}"),
+            Ok(super::Content::Empty) => println!("get: empty"),
+            Err(e) => println!("get err: {e:#}"),
+        }
+    }
+
+    /// 手動：先在剪貼簿放剪下的檔案，再 `cargo test clipboard::tests::手動_讀 -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn 手動_讀剪貼簿() {
+        match super::get() {
+            Ok(super::Content::Files { paths, cut }) => println!("get: files {paths:?} cut {cut}"),
+            Ok(super::Content::Image(_)) => println!("get: image"),
             Ok(super::Content::Empty) => println!("get: empty"),
             Err(e) => println!("get err: {e:#}"),
         }
