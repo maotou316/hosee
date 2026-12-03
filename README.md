@@ -32,7 +32,8 @@ target\release\hosee.exe --stats            # 目錄資料庫統計
 | Backspace | 上層資料夾 |
 | Ctrl+滾輪 | 放大／縮小縮圖 |
 | Ctrl+0…5 | 設定評等 |
-| Delete | 移到資源回收筒（會先確認） |
+| Delete | 直接移到資源回收筒（不確認） |
+| Shift+Delete | 永久刪除，不進資源回收筒（會先確認） |
 | F5 | 重新整理 |
 
 檢視模式：
