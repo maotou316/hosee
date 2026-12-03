@@ -72,6 +72,10 @@ struct Queues {
     full: VecDeque<PathBuf>,
     inflight: HashSet<PathBuf>,
     thumb: Vec<(PathBuf, Tier, u64)>,
+    /// 背景編目：目前資料夾裡還沒確認過縮圖的檔案（從尾端取）
+    background: Vec<(PathBuf, u64)>,
+    /// 正在做背景編目的執行緒數
+    indexing: usize,
     max_side: u32,
 }
 
@@ -106,6 +110,13 @@ pub fn load_or_make_thumb(catalog: &Catalog, path: &Path, tier: Tier) -> Result<
         }
     }
 
+    let (small, large, orig) = build_thumbs(catalog, path, size, mtime)?;
+    let chosen = if tier == Tier::Small { small } else { large };
+    Ok((chosen.into_rgba8(), orig, false))
+}
+
+/// 解原圖，把兩級縮圖都做好存進資料庫。回傳（小縮圖, 大縮圖, 原圖尺寸）。
+fn build_thumbs(catalog: &Catalog, path: &Path, size: u64, mtime: i64) -> Result<(DynamicImage, DynamicImage, (u32, u32))> {
     let (img, orig) = decode::decode_for_thumb(path, Tier::Large.side())?;
     let large = DynamicImage::ImageRgb8(decode::thumbnail_rgb(&img, Tier::Large.side()));
     drop(img);
@@ -116,8 +127,18 @@ pub fn load_or_make_thumb(catalog: &Catalog, path: &Path, tier: Tier) -> Result<
         let jpeg = decode::encode_jpeg(rgb, THUMB_QUALITY)?;
         catalog.put_thumb(path, t as u8, size, mtime, orig, (rgb.width(), rgb.height()), THUMB_QUALITY, &jpeg)?;
     }
-    let chosen = if tier == Tier::Small { small } else { large };
-    Ok((chosen.into_rgba8(), orig, false))
+    Ok((small, large, orig))
+}
+
+/// 確保兩級縮圖都在資料庫裡；已經有就只花一次查詢。回傳是否新建了。
+pub fn ensure_thumb(catalog: &Catalog, path: &Path) -> Result<bool> {
+    let md = std::fs::metadata(path)?;
+    let (size, mtime) = (md.len(), mtime_secs(&md));
+    if catalog.has_thumb(path, Tier::Small as u8, size, mtime) && catalog.has_thumb(path, Tier::Large as u8, size, mtime) {
+        return Ok(false);
+    }
+    // 缺任何一級都整組重建；走 load_or_make_thumb 的話，只缺大縮圖時會命中小縮圖的快取而什麼都沒做
+    build_thumbs(catalog, path, size, mtime).map(|_| true)
 }
 
 fn to_color_image(img: RgbaImage) -> ColorImage {
@@ -140,7 +161,11 @@ fn load_full(path: &Path, max_side: u32) -> Result<(ColorImage, (u32, u32))> {
 enum Job {
     Full(PathBuf, u32),
     Thumb(PathBuf, Tier, u64),
+    Index(PathBuf, u64),
 }
+
+/// 同時做背景編目的執行緒上限。
+const MAX_INDEXERS: usize = 2;
 
 fn worker(shared: Arc<Shared>, catalog: Arc<Catalog>, tx: Sender<Loaded>, ctx: Context) {
     loop {
@@ -154,6 +179,14 @@ fn worker(shared: Arc<Shared>, catalog: Arc<Catalog>, tx: Sender<Loaded>, ctx: C
                 if let Some((path, tier, gen)) = q.thumb.pop() {
                     break Job::Thumb(path, tier, gen);
                 }
+                // 畫面上要的都做完了，才輪到背景編目
+                // 而且只讓少數幾條去做：解原圖中途停不下來，全部佔滿的話開圖和新捲到的縮圖都得等
+                if q.indexing < MAX_INDEXERS {
+                    if let Some((path, gen)) = q.background.pop() {
+                        q.indexing += 1;
+                        break Job::Index(path, gen);
+                    }
+                }
                 q = shared.wake.wait(q).unwrap();
             }
         };
@@ -166,6 +199,15 @@ fn worker(shared: Arc<Shared>, catalog: Arc<Catalog>, tx: Sender<Loaded>, ctx: C
                     Ok((image, orig)) => Loaded::Full { path, image: Ok(image), orig },
                     Err(e) => Loaded::Full { path, image: Err(format!("{e:#}")), orig: (0, 0) },
                 }
+            }
+            Job::Index(path, gen) => {
+                // 只確保縮圖存在資料庫裡，不解碼、不回報，之後捲到時直接命中快取
+                if gen == shared.gen.load(Ordering::Relaxed) {
+                    // 解碼器遇到壞檔 panic 也要走到下面的遞減，否則背景編目的名額會被永久佔住
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ensure_thumb(&catalog, &path)));
+                }
+                shared.queues.lock().unwrap().indexing -= 1;
+                continue;
             }
             Job::Thumb(path, tier, gen) => {
                 // 使用者已經換資料夾，這份工作沒人要了
@@ -216,7 +258,9 @@ impl Loader {
     /// 換資料夾：作廢所有排隊中的縮圖工作，回傳新的世代號。
     pub fn next_generation(&self) -> u64 {
         let gen = self.shared.gen.fetch_add(1, Ordering::Relaxed) + 1;
-        self.shared.queues.lock().unwrap().thumb.clear();
+        let mut q = self.shared.queues.lock().unwrap();
+        q.thumb.clear();
+        q.background.clear();
         gen
     }
 
@@ -230,6 +274,35 @@ impl Loader {
         q.thumb.extend(paths.into_iter().rev().map(|(p, tier)| (p, tier, gen)));
         drop(q);
         self.shared.wake.notify_all();
+    }
+
+    /// 只留下畫面上還看得到的縮圖工作，回傳被丟掉的路徑。
+    /// 在幾千張的資料夾裡快速捲動時，捲過去的那些就不必再做了。
+    pub fn keep_only_thumbs(&self, keep: &HashSet<PathBuf>) -> Vec<PathBuf> {
+        let mut q = self.shared.queues.lock().unwrap();
+        let mut dropped = Vec::new();
+        q.thumb.retain(|(path, _, _)| {
+            let wanted = keep.contains(path);
+            if !wanted {
+                dropped.push(path.clone());
+            }
+            wanted
+        });
+        dropped
+    }
+
+    /// 設定背景編目清單（依畫面順序）。閒置的執行緒會從頭開始把整個資料夾的縮圖建好。
+    pub fn set_background(&self, paths: Vec<PathBuf>) {
+        let gen = self.generation();
+        let mut q = self.shared.queues.lock().unwrap();
+        q.background = paths.into_iter().rev().map(|p| (p, gen)).collect();
+        drop(q);
+        self.shared.wake.notify_all();
+    }
+
+    /// 背景編目還剩幾個檔案沒確認。
+    pub fn background_left(&self) -> usize {
+        self.shared.queues.lock().unwrap().background.len()
     }
 
     /// 設定目前想要的全圖（依優先順序）。排隊中但不再需要的會被丟掉。
@@ -289,6 +362,14 @@ mod tests {
         image::RgbImage::from_pixel(40, 30, image::Rgb([1, 2, 3])).save(&tiny).unwrap();
         let (thumb, ..) = load_or_make_thumb(&catalog, &tiny, Tier::Large).unwrap();
         assert_eq!((thumb.width(), thumb.height()), (40, 30));
+
+        // 背景編目：已經有的不重做，沒有的才建
+        assert!(!ensure_thumb(&catalog, &file).unwrap());
+        let fresh = dir.join("fresh.png");
+        image::RgbImage::from_pixel(600, 400, image::Rgb([5, 5, 5])).save(&fresh).unwrap();
+        assert!(ensure_thumb(&catalog, &fresh).unwrap());
+        assert!(!ensure_thumb(&catalog, &fresh).unwrap());
+        assert!(load_or_make_thumb(&catalog, &fresh, Tier::Large).unwrap().2);
 
         // 不是影像的檔案要回錯誤，不能當掉
         let bogus = dir.join("bogus.jpg");

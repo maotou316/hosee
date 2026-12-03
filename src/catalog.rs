@@ -123,6 +123,27 @@ impl Catalog {
         .flatten()
     }
 
+    /// 只問「這個檔案的縮圖還有效嗎」，不把縮圖內容讀出來。背景編目用。
+    pub fn has_thumb(&self, path: &Path, tier: u8, size: u64, mtime: i64) -> bool {
+        let Some((dir, name)) = split(path) else {
+            return false;
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT 1
+               FROM asset a
+               JOIN folder f ON f.folder_id = a.folder_id
+               JOIN thumb_tier t ON t.asset_id = a.asset_id AND t.tier = ?5
+              WHERE f.path = ?1 AND a.name = ?2 AND a.size = ?3 AND a.mtime = ?4",
+            params![dir, name, size as i64, mtime, tier],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
     /// 寫入（或覆寫）一張縮圖，同時更新資產的檔案指紋。評等會保留。
     #[allow(clippy::too_many_arguments)]
     pub fn put_thumb(
@@ -263,6 +284,9 @@ mod tests {
         assert!(cat.get_thumb(p, 1, 101, 5).is_none());
         assert!(cat.get_thumb(p, 1, 100, 6).is_none());
 
+        assert!(cat.has_thumb(p, 1, 100, 5));
+        assert!(!cat.has_thumb(p, 0, 100, 5));
+        assert!(!cat.has_thumb(p, 1, 100, 6));
         // 不同級別各存各的
         assert!(cat.get_thumb(p, 0, 100, 5).is_none());
         cat.put_thumb(p, 0, 100, 5, (4000, 3000), (64, 48), 80, b"small").unwrap();
