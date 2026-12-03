@@ -2,11 +2,18 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod clipboard;
+mod dupes;
+mod archive;
+mod exifedit;
+mod fileops;
 mod catalog;
 mod decode;
 mod loader;
 mod meta;
 mod scan;
+#[cfg(windows)]
+mod wic;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,6 +33,7 @@ hosee — 看圖軟體
   hosee                     開啟管理模式（上次的資料夾）
   hosee <資料夾>            以管理模式開啟該資料夾
   hosee <影像檔>            快速檢視：直接全視窗顯示該檔，可前後翻同資料夾的圖
+  hosee <壓縮檔.zip|.cbz>   瀏覽壓縮檔裡的圖
   hosee --scan <資料夾> [-r]  不開視窗，預先建立縮圖快取（-r 含子資料夾）
   hosee --info <影像檔>     顯示尺寸與 EXIF
   hosee --stats             顯示目錄資料庫統計
@@ -79,6 +87,23 @@ fn main() -> Result<()> {
                 }
                 return Ok(());
             }
+            // 除錯用（不列在說明裡）：把解碼結果存成 PNG，`--thumb` 改走縮圖路徑
+            "--render" | "--thumb" => {
+                let (Some(file), Some(out)) = (args.get(1), args.get(2)) else {
+                    bail!("{first} <影像檔> <輸出.png>");
+                };
+                let started = std::time::Instant::now();
+                let (img, orig) = if first == "--thumb" {
+                    decode::decode_for_thumb(&absolute(file), loader::THUMB_SIDE)?
+                } else {
+                    let img = decode::decode(&absolute(file))?;
+                    let orig = (img.width(), img.height());
+                    (img, orig)
+                };
+                println!("原圖 {} x {}，輸出 {} x {}，{:?}", orig.0, orig.1, img.width(), img.height(), started.elapsed());
+                img.to_rgba8().save(out)?;
+                return Ok(());
+            }
             "--stats" => {
                 let catalog = Catalog::open(&Catalog::default_path())?;
                 return scan::print_stats(&catalog);
@@ -100,6 +125,11 @@ fn main() -> Result<()> {
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([640.0, 400.0])
             .with_drag_and_drop(true),
+        #[cfg(windows)]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            builder.with_msg_hook(clipboard::msg_hook);
+        })),
         ..Default::default()
     };
     eframe::run_native(

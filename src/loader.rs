@@ -50,6 +50,9 @@ impl Tier {
 
 pub const THUMB_QUALITY: u8 = 80;
 
+/// 動畫的每一格與顯示毫秒數；一般影像只有一格。
+pub type Frames = Vec<(ColorImage, u32)>;
+
 pub enum Loaded {
     Thumb {
         path: PathBuf,
@@ -62,7 +65,8 @@ pub enum Loaded {
     },
     Full {
         path: PathBuf,
-        image: Result<ColorImage, String>,
+        /// 每一格與它的顯示毫秒數；一般影像只有一格
+        image: Result<Frames, String>,
         orig: (u32, u32),
     },
 }
@@ -98,11 +102,34 @@ pub fn mtime_secs(md: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+/// 檔案指紋（大小, 修改時間）。壓縮檔內的檔案用壓縮檔本身的，壓縮檔一改就全部重建。
+pub fn fingerprint(path: &Path) -> Result<(u64, i64)> {
+    let real = crate::archive::member(path).map(|(archive, _)| archive);
+    let md = std::fs::metadata(real.as_deref().unwrap_or(path))?;
+    Ok((md.len(), mtime_secs(&md)))
+}
+
+/// 拍攝時間換成「當地時間的秒數」，跟修改時間放在同一條時間軸上比較用。
+pub fn naive_secs(t: chrono::NaiveDateTime) -> i64 {
+    t.and_utc().timestamp()
+}
+
+/// 修改時間（UTC 秒數）換成當地時間的秒數。
+pub fn local_secs(utc: i64) -> i64 {
+    chrono::DateTime::from_timestamp(utc, 0).map(|t| naive_secs(t.with_timezone(&chrono::Local).naive_local())).unwrap_or(utc)
+}
+
+/// 讀拍攝時間並存進目錄資料庫。
+pub fn record_taken(catalog: &Catalog, path: &Path, size: u64, mtime: i64) -> Option<i64> {
+    let taken = crate::meta::taken_time(path).map(naive_secs);
+    let _ = catalog.put_taken(path, size, mtime, taken);
+    taken
+}
+
 /// 取某一級的縮圖：先查目錄資料庫，沒有或已失效才解原圖，並一次把兩級都做好存回去。
 /// 回傳（縮圖像素, 原圖尺寸, 是否來自快取）。
 pub fn load_or_make_thumb(catalog: &Catalog, path: &Path, tier: Tier) -> Result<(RgbaImage, (u32, u32), bool)> {
-    let md = std::fs::metadata(path)?;
-    let (size, mtime) = (md.len(), mtime_secs(&md));
+    let (size, mtime) = fingerprint(path)?;
 
     if let Some(hit) = catalog.get_thumb(path, tier as u8, size, mtime) {
         if let Ok(img) = image::load_from_memory_with_format(&hit.jpeg, ImageFormat::Jpeg) {
@@ -127,13 +154,14 @@ fn build_thumbs(catalog: &Catalog, path: &Path, size: u64, mtime: i64) -> Result
         let jpeg = decode::encode_jpeg(rgb, THUMB_QUALITY)?;
         catalog.put_thumb(path, t as u8, size, mtime, orig, (rgb.width(), rgb.height()), THUMB_QUALITY, &jpeg)?;
     }
+    // 反正都讀過這個檔案了，順便記下拍攝時間，依拍攝日期排序時就不用再讀
+    record_taken(catalog, path, size, mtime);
     Ok((small, large, orig))
 }
 
 /// 確保兩級縮圖都在資料庫裡；已經有就只花一次查詢。回傳是否新建了。
 pub fn ensure_thumb(catalog: &Catalog, path: &Path) -> Result<bool> {
-    let md = std::fs::metadata(path)?;
-    let (size, mtime) = (md.len(), mtime_secs(&md));
+    let (size, mtime) = fingerprint(path)?;
     if catalog.has_thumb(path, Tier::Small as u8, size, mtime) && catalog.has_thumb(path, Tier::Large as u8, size, mtime) {
         return Ok(false);
     }
@@ -146,16 +174,27 @@ fn to_color_image(img: RgbaImage) -> ColorImage {
     ColorImage::from_rgba_unmultiplied(size, img.as_raw())
 }
 
-/// 解全圖；超過顯示卡貼圖上限就先縮小，避免上傳失敗。
-fn load_full(path: &Path, max_side: u32) -> Result<(ColorImage, (u32, u32))> {
-    let img = decode::decode(path)?;
-    let orig = (img.width(), img.height());
-    let img = if max_side > 0 && (orig.0 > max_side || orig.1 > max_side) {
+fn fit_texture(img: DynamicImage, max_side: u32) -> DynamicImage {
+    if max_side > 0 && (img.width() > max_side || img.height() > max_side) {
         img.resize(max_side, max_side, image::imageops::FilterType::Triangle)
     } else {
         img
-    };
-    Ok((to_color_image(img.into_rgba8()), orig))
+    }
+}
+
+/// 解全圖（動畫解出每一格）；超過顯示卡貼圖上限就先縮小，避免上傳失敗。
+fn load_full(path: &Path, max_side: u32) -> Result<(Frames, (u32, u32))> {
+    if let Some(frames) = decode::decode_animation(path)? {
+        let orig = (frames[0].image.width(), frames[0].image.height());
+        let frames = frames
+            .into_iter()
+            .map(|f| (to_color_image(fit_texture(DynamicImage::ImageRgba8(f.image), max_side).into_rgba8()), f.delay_ms))
+            .collect();
+        return Ok((frames, orig));
+    }
+    let img = decode::decode(path)?;
+    let orig = (img.width(), img.height());
+    Ok((vec![(to_color_image(fit_texture(img, max_side).into_rgba8()), 0)], orig))
 }
 
 enum Job {

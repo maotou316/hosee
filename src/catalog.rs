@@ -43,6 +43,20 @@ CREATE TABLE IF NOT EXISTS thumb_tier(
     jpeg     BLOB NOT NULL,
     PRIMARY KEY(asset_id, tier)
 );
+-- 拍攝時間（EXIF，當地時間的秒數；沒有就是 NULL），檔案大小、修改時間對不上就失效
+CREATE TABLE IF NOT EXISTS taken(
+    asset_id INTEGER PRIMARY KEY REFERENCES asset(asset_id) ON DELETE CASCADE,
+    size     INTEGER NOT NULL,
+    mtime    INTEGER NOT NULL,
+    taken    INTEGER
+);
+-- 找重複照片用的感知雜湊
+CREATE TABLE IF NOT EXISTS phash(
+    asset_id INTEGER PRIMARY KEY REFERENCES asset(asset_id) ON DELETE CASCADE,
+    size     INTEGER NOT NULL,
+    mtime    INTEGER NOT NULL,
+    hash     INTEGER NOT NULL
+);
 ";
 
 /// 快取命中的縮圖。
@@ -75,6 +89,21 @@ fn split(path: &Path) -> Option<(String, String)> {
 fn folder_id(conn: &Connection, dir: &str) -> rusqlite::Result<i64> {
     conn.execute("INSERT OR IGNORE INTO folder(path) VALUES(?1)", [dir])?;
     conn.query_row("SELECT folder_id FROM folder WHERE path=?1", [dir], |r| r.get(0))
+}
+
+/// 取得（沒有就建立）資產編號。
+fn asset_id(conn: &Connection, dir: &str, name: &str) -> rusqlite::Result<i64> {
+    let fid = folder_id(conn, dir)?;
+    conn.execute("INSERT OR IGNORE INTO asset(folder_id, name) VALUES(?1, ?2)", params![fid, name])?;
+    conn.query_row("SELECT asset_id FROM asset WHERE folder_id=?1 AND name=?2", params![fid, name], |r| r.get(0))
+}
+
+/// 附在資產上、以檔案指紋判斷是否失效的值（拍攝時間、感知雜湊）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamped<T> {
+    pub size: u64,
+    pub mtime: i64,
+    pub value: T,
 }
 
 impl Catalog {
@@ -228,6 +257,83 @@ impl Catalog {
         Ok(())
     }
 
+    /// 檔案改名或搬走：評等與縮圖跟著走。目的地原本有資料的話先清掉。
+    pub fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        let (from_dir, from_name) = split(from).context("路徑沒有檔名")?;
+        let (to_dir, to_name) = split(to).context("路徑沒有檔名")?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let source: Option<i64> = tx
+            .query_row(
+                "SELECT a.asset_id FROM asset a JOIN folder f ON f.folder_id = a.folder_id WHERE f.path = ?1 AND a.name = ?2",
+                params![from_dir, from_name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(aid) = source {
+            let fid = folder_id(&tx, &to_dir)?;
+            // 只改大小寫時來源和目的地是同一筆，不能先刪
+            tx.execute("DELETE FROM asset WHERE folder_id = ?1 AND name = ?2 AND asset_id <> ?3", params![fid, to_name, aid])?;
+            tx.execute("UPDATE asset SET folder_id = ?1, name = ?2 WHERE asset_id = ?3", params![fid, to_name, aid])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn stamped_map(&self, table: &str, column: &str, dir: &Path) -> HashMap<String, (u64, i64, Option<i64>)> {
+        let dir = dir.to_string_lossy();
+        let conn = self.conn.lock().unwrap();
+        let mut out = HashMap::new();
+        let sql = format!(
+            "SELECT a.name, t.size, t.mtime, t.{column} FROM {table} t
+               JOIN asset a ON a.asset_id = t.asset_id
+               JOIN folder f ON f.folder_id = a.folder_id
+              WHERE f.path = ?1"
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return out;
+        };
+        let rows = stmt.query_map([dir.as_ref()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?)));
+        if let Ok(rows) = rows {
+            for (name, size, mtime, value) in rows.flatten() {
+                out.insert(name.to_lowercase(), (size as u64, mtime, value));
+            }
+        }
+        out
+    }
+
+    fn put_stamped(&self, table: &str, column: &str, path: &Path, size: u64, mtime: i64, value: Option<i64>) -> Result<()> {
+        let (dir, name) = split(path).context("路徑沒有檔名")?;
+        let conn = self.conn.lock().unwrap();
+        let aid = asset_id(&conn, &dir, &name)?;
+        conn.execute(
+            &format!("INSERT OR REPLACE INTO {table}(asset_id, size, mtime, {column}) VALUES(?1, ?2, ?3, ?4)"),
+            params![aid, size as i64, mtime, value],
+        )?;
+        Ok(())
+    }
+
+    /// 整個資料夾的拍攝時間快取（鍵是小寫檔名）。
+    pub fn taken_map(&self, dir: &Path) -> HashMap<String, Stamped<Option<i64>>> {
+        self.stamped_map("taken", "taken", dir).into_iter().map(|(k, (size, mtime, value))| (k, Stamped { size, mtime, value })).collect()
+    }
+
+    pub fn put_taken(&self, path: &Path, size: u64, mtime: i64, taken: Option<i64>) -> Result<()> {
+        self.put_stamped("taken", "taken", path, size, mtime, taken)
+    }
+
+    /// 整個資料夾的感知雜湊快取（鍵是小寫檔名）。
+    pub fn phash_map(&self, dir: &Path) -> HashMap<String, Stamped<u64>> {
+        self.stamped_map("phash", "hash", dir)
+            .into_iter()
+            .filter_map(|(k, (size, mtime, value))| Some((k, Stamped { size, mtime, value: value? as u64 })))
+            .collect()
+    }
+
+    pub fn put_phash(&self, path: &Path, size: u64, mtime: i64, hash: u64) -> Result<()> {
+        self.put_stamped("phash", "hash", path, size, mtime, Some(hash as i64))
+    }
+
     pub fn get_config(&self, key: &str) -> Option<String> {
         let conn = self.conn.lock().unwrap();
         conn.query_row("SELECT value FROM config WHERE key=?1", [key], |r| r.get(0))
@@ -314,6 +420,34 @@ mod tests {
         cat.remove(p).unwrap();
         let s = cat.stats().unwrap();
         assert_eq!((s.assets, s.thumbs), (0, 0));
+    }
+
+    #[test]
+    fn 改名帶著評等與縮圖走_拍攝時間與雜湊有指紋() {
+        let cat = Catalog::open(&temp_db("rename")).unwrap();
+        let (a, b) = (Path::new(r"C:\p\a.jpg"), Path::new(r"D:\q\b.jpg"));
+        cat.set_rating(a, 3).unwrap();
+        cat.put_thumb(a, 0, 5, 6, (8, 8), (8, 8), 80, b"x").unwrap();
+        cat.put_taken(a, 5, 6, Some(1234)).unwrap();
+        // 目的地原本有別的資料要被取代
+        cat.set_rating(b, 1).unwrap();
+        cat.rename(a, b).unwrap();
+        assert_eq!(cat.ratings(Path::new(r"D:\q")).get("b.jpg"), Some(&3));
+        assert!(cat.ratings(Path::new(r"C:\p")).is_empty());
+        assert!(cat.get_thumb(b, 0, 5, 6).is_some());
+        assert_eq!(cat.taken_map(Path::new(r"D:\q")).get("b.jpg"), Some(&Stamped { size: 5, mtime: 6, value: Some(1234) }));
+        // 只改大小寫
+        cat.rename(b, Path::new(r"D:\q\B.JPG")).unwrap();
+        assert_eq!(cat.ratings(Path::new(r"D:\q")).get("b.jpg"), Some(&3));
+        // 沒有資料的檔案改名不會出錯
+        cat.rename(Path::new(r"C:\x.jpg"), Path::new(r"C:\y.jpg")).unwrap();
+
+        cat.put_taken(a, 1, 2, None).unwrap();
+        assert_eq!(cat.taken_map(Path::new(r"C:\p"))["a.jpg"].value, None);
+        cat.put_phash(a, 1, 2, u64::MAX).unwrap();
+        assert_eq!(cat.phash_map(Path::new(r"C:\p"))["a.jpg"], Stamped { size: 1, mtime: 2, value: u64::MAX });
+        cat.remove(a).unwrap();
+        assert!(cat.phash_map(Path::new(r"C:\p")).is_empty());
     }
 
     #[test]

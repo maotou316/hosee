@@ -15,6 +15,11 @@ trash = "5"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 anyhow = "1"
 jpeg-decoder = "0.3"
+rfd = "0.18.0"
+jxl-oxide = { version = "0.12.6", features = ["image"] }
+notify = "9.0.0"
+winit = "0.30"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 # 影像解碼在未最佳化時慢到無法使用，所以連 dev 也把相依套件開到 O3
 [profile.dev]
@@ -25,3 +30,10 @@ opt-level = 3
 
 [profile.release]
 opt-level = 3
+
+[target."cfg(windows)".dependencies]
+clipboard-win = "5.4.3"
+windows = { version = "0.101.0", features = ["Win32_Graphics_Imaging", "Win32_System_Com", "Win32_Foundation", "Win32_System_Variant", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_Shell", "Win32_System_Ole", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.31", features = ["eframe", "wgpu", "snapshot"] }
