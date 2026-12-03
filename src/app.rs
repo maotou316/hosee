@@ -149,6 +149,8 @@ pub struct App {
     confirm_delete: Option<Vec<(PathBuf, bool)>>,
     /// 刪除鍵按下後還沒放開：按住時的鍵盤連發不再刪下一張
     delete_held: bool,
+    /// 最後點的是左側樹狀列：這時 Delete 刪的是目前所在的資料夾，而不是縮圖區選取的項目
+    tree_focus: bool,
     status: String,
     last_title: String,
 }
@@ -516,6 +518,7 @@ impl App {
             info_cache: None,
             confirm_delete: None,
             delete_held: false,
+            tree_focus: false,
             status: String::new(),
             last_title: String::new(),
         };
@@ -1091,6 +1094,12 @@ impl App {
             }
             return;
         }
+        if self.tree_focus {
+            if let Some(permanent) = self.delete_key(ctx) {
+                self.delete_current_dir(permanent);
+            }
+            return;
+        }
         if total == 0 {
             return;
         }
@@ -1159,6 +1168,25 @@ impl App {
                     .collect();
                 self.confirm_delete = Some(targets);
             }
+        }
+    }
+
+    /// 在左側樹狀列按刪除鍵：刪掉目前所在的資料夾（磁碟根目錄不刪），刪完退到上層。
+    fn delete_current_dir(&mut self, permanent: bool) {
+        let dir = self.dir.clone();
+        if dir.parent().is_none() {
+            self.status = "磁碟根目錄不能刪除".to_owned();
+            return;
+        }
+        // 刪完會退到上層；焦點交回縮圖區，免得再按一次 Delete 連上層也刪掉
+        self.tree_focus = false;
+        if !permanent {
+            self.delete_many(vec![dir], Removal::Trash);
+        } else if self.subdirs.is_empty() && self.all_files.is_empty() {
+            // 看起來是空的：先試 remove_dir，裡面其實有東西（隱藏檔、非影像檔）就改走確認框
+            self.delete_empty_dirs(vec![dir]);
+        } else {
+            self.confirm_delete = Some(vec![(dir, true)]);
         }
     }
 
@@ -1569,9 +1597,24 @@ impl App {
                 }
             });
         });
-        egui::SidePanel::left("tree").resizable(true).default_width(240.0).show(ctx, |ui| self.ui_tree(ui));
+        let tree = egui::SidePanel::left("tree").resizable(true).default_width(240.0).show(ctx, |ui| self.ui_tree(ui)).response.rect;
         egui::SidePanel::right("props").resizable(true).default_width(270.0).show(ctx, |ui| self.ui_properties(ui));
-        egui::CentralPanel::default().show(ctx, |ui| self.ui_grid(ui));
+        let grid = egui::CentralPanel::default().show(ctx, |ui| self.ui_grid(ui)).response.rect;
+        // 最後點哪一區，Delete 就作用在哪一區；在縮圖區用方向鍵移動也算回到縮圖區
+        if self.confirm_delete.is_none() {
+            let press = ctx.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten());
+            if let Some(p) = press {
+                if tree.contains(p) {
+                    self.tree_focus = true;
+                } else if grid.contains(p) {
+                    self.tree_focus = false;
+                }
+            }
+            let grid_keys = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Home, Key::End, Key::PageUp, Key::PageDown];
+            if !ctx.wants_keyboard_input() && ctx.input(|i| grid_keys.iter().any(|k| i.key_pressed(*k))) {
+                self.tree_focus = false;
+            }
+        }
     }
 
     // ── 檢視模式介面 ──
