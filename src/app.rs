@@ -1325,7 +1325,8 @@ impl App {
                 None => {}
             }
         }
-        if let Some(index) = activate {
+        // 刪除確認框開著時不開圖、不換資料夾，免得確認的對象跟畫面對不上
+        if let Some(index) = activate.filter(|_| self.confirm_delete.is_none()) {
             self.activate(&ctx, index);
         }
     }

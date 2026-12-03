@@ -203,7 +203,8 @@ fn worker(shared: Arc<Shared>, catalog: Arc<Catalog>, tx: Sender<Loaded>, ctx: C
             Job::Index(path, gen) => {
                 // 只確保縮圖存在資料庫裡，不解碼、不回報，之後捲到時直接命中快取
                 if gen == shared.gen.load(Ordering::Relaxed) {
-                    let _ = ensure_thumb(&catalog, &path);
+                    // 解碼器遇到壞檔 panic 也要走到下面的遞減，否則背景編目的名額會被永久佔住
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ensure_thumb(&catalog, &path)));
                 }
                 shared.queues.lock().unwrap().indexing -= 1;
                 continue;
