@@ -1,0 +1,312 @@
+//! 背景載入器：縮圖與全圖都在工作執行緒解碼，UI 執行緒只收結果。
+//!
+//! 兩條佇列：
+//! - 全圖佇列（優先）：目前這張加上前後幾張的預讀，每次換圖整條換掉。
+//! - 縮圖堆疊（後進先出）：最後捲到的那批先做，換資料夾時靠世代號丟棄舊工作。
+
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::UNIX_EPOCH;
+
+use anyhow::Result;
+use eframe::egui::{ColorImage, Context};
+use image::{DynamicImage, ImageFormat, RgbaImage};
+
+use crate::catalog::Catalog;
+use crate::decode;
+
+/// 存進目錄資料庫的大縮圖最長邊，也是縮圖格能放到的最大尺寸。
+pub const THUMB_SIDE: u32 = 1024;
+/// 小縮圖最長邊。一般大小的縮圖格用這一級，解碼與上傳貼圖都比大縮圖快一個量級。
+pub const THUMB_SMALL: u32 = 256;
+
+/// 縮圖級別（ACDSee 的 ThumbDefn 是 240／120／48 三級）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Tier {
+    Small = 0,
+    Large = 1,
+}
+
+impl Tier {
+    pub fn side(self) -> u32 {
+        match self {
+            Tier::Small => THUMB_SMALL,
+            Tier::Large => THUMB_SIDE,
+        }
+    }
+
+    /// 螢幕上要畫成 `pixels` 個實體像素時該用哪一級。容許小縮圖放大一點點。
+    pub fn for_display(pixels: f32) -> Tier {
+        if pixels <= THUMB_SMALL as f32 * 1.15 {
+            Tier::Small
+        } else {
+            Tier::Large
+        }
+    }
+}
+
+pub const THUMB_QUALITY: u8 = 80;
+
+pub enum Loaded {
+    Thumb {
+        path: PathBuf,
+        gen: u64,
+        tier: Tier,
+        /// 解碼失敗是 None
+        image: Option<ColorImage>,
+        /// 原圖尺寸
+        orig: (u32, u32),
+    },
+    Full {
+        path: PathBuf,
+        image: Result<ColorImage, String>,
+        orig: (u32, u32),
+    },
+}
+
+#[derive(Default)]
+struct Queues {
+    full: VecDeque<PathBuf>,
+    inflight: HashSet<PathBuf>,
+    thumb: Vec<(PathBuf, Tier, u64)>,
+    max_side: u32,
+}
+
+struct Shared {
+    queues: Mutex<Queues>,
+    wake: Condvar,
+    gen: AtomicU64,
+}
+
+pub struct Loader {
+    shared: Arc<Shared>,
+    rx: Receiver<Loaded>,
+}
+
+pub fn mtime_secs(md: &std::fs::Metadata) -> i64 {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 取某一級的縮圖：先查目錄資料庫，沒有或已失效才解原圖，並一次把兩級都做好存回去。
+/// 回傳（縮圖像素, 原圖尺寸, 是否來自快取）。
+pub fn load_or_make_thumb(catalog: &Catalog, path: &Path, tier: Tier) -> Result<(RgbaImage, (u32, u32), bool)> {
+    let md = std::fs::metadata(path)?;
+    let (size, mtime) = (md.len(), mtime_secs(&md));
+
+    if let Some(hit) = catalog.get_thumb(path, tier as u8, size, mtime) {
+        if let Ok(img) = image::load_from_memory_with_format(&hit.jpeg, ImageFormat::Jpeg) {
+            return Ok((img.to_rgba8(), (hit.width, hit.height), true));
+        }
+    }
+
+    let (img, orig) = decode::decode_for_thumb(path, Tier::Large.side())?;
+    let large = DynamicImage::ImageRgb8(decode::thumbnail_rgb(&img, Tier::Large.side()));
+    drop(img);
+    // 小縮圖從大縮圖再縮一次，不必重解原圖
+    let small = DynamicImage::ImageRgb8(decode::thumbnail_rgb(&large, Tier::Small.side()));
+    for (t, thumb) in [(Tier::Small, &small), (Tier::Large, &large)] {
+        let rgb = thumb.as_rgb8().expect("thumbnail_rgb 一定回傳 RGB");
+        let jpeg = decode::encode_jpeg(rgb, THUMB_QUALITY)?;
+        catalog.put_thumb(path, t as u8, size, mtime, orig, (rgb.width(), rgb.height()), THUMB_QUALITY, &jpeg)?;
+    }
+    let chosen = if tier == Tier::Small { small } else { large };
+    Ok((chosen.into_rgba8(), orig, false))
+}
+
+fn to_color_image(img: RgbaImage) -> ColorImage {
+    let size = [img.width() as usize, img.height() as usize];
+    ColorImage::from_rgba_unmultiplied(size, img.as_raw())
+}
+
+/// 解全圖；超過顯示卡貼圖上限就先縮小，避免上傳失敗。
+fn load_full(path: &Path, max_side: u32) -> Result<(ColorImage, (u32, u32))> {
+    let img = decode::decode(path)?;
+    let orig = (img.width(), img.height());
+    let img = if max_side > 0 && (orig.0 > max_side || orig.1 > max_side) {
+        img.resize(max_side, max_side, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    Ok((to_color_image(img.into_rgba8()), orig))
+}
+
+enum Job {
+    Full(PathBuf, u32),
+    Thumb(PathBuf, Tier, u64),
+}
+
+fn worker(shared: Arc<Shared>, catalog: Arc<Catalog>, tx: Sender<Loaded>, ctx: Context) {
+    loop {
+        let job = {
+            let mut q = shared.queues.lock().unwrap();
+            loop {
+                if let Some(path) = q.full.pop_front() {
+                    q.inflight.insert(path.clone());
+                    break Job::Full(path, q.max_side);
+                }
+                if let Some((path, tier, gen)) = q.thumb.pop() {
+                    break Job::Thumb(path, tier, gen);
+                }
+                q = shared.wake.wait(q).unwrap();
+            }
+        };
+
+        let msg = match job {
+            Job::Full(path, max_side) => {
+                let result = load_full(&path, max_side);
+                shared.queues.lock().unwrap().inflight.remove(&path);
+                match result {
+                    Ok((image, orig)) => Loaded::Full { path, image: Ok(image), orig },
+                    Err(e) => Loaded::Full { path, image: Err(format!("{e:#}")), orig: (0, 0) },
+                }
+            }
+            Job::Thumb(path, tier, gen) => {
+                // 使用者已經換資料夾，這份工作沒人要了
+                if gen != shared.gen.load(Ordering::Relaxed) {
+                    continue;
+                }
+                match load_or_make_thumb(&catalog, &path, tier) {
+                    Ok((img, orig, _)) => Loaded::Thumb { path, gen, tier, image: Some(to_color_image(img)), orig },
+                    Err(_) => Loaded::Thumb { path, gen, tier, image: None, orig: (0, 0) },
+                }
+            }
+        };
+
+        if tx.send(msg).is_err() {
+            return;
+        }
+        ctx.request_repaint();
+    }
+}
+
+impl Loader {
+    pub fn new(ctx: Context, catalog: Arc<Catalog>) -> Self {
+        let shared = Arc::new(Shared {
+            queues: Mutex::new(Queues::default()),
+            wake: Condvar::new(),
+            gen: AtomicU64::new(0),
+        });
+        let (tx, rx) = channel();
+        // 留一顆核心給 UI
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1))
+            .unwrap_or(2)
+            .clamp(2, 8);
+        for i in 0..threads {
+            let (shared, catalog, tx, ctx) = (shared.clone(), catalog.clone(), tx.clone(), ctx.clone());
+            std::thread::Builder::new()
+                .name(format!("hosee-decode-{i}"))
+                .spawn(move || worker(shared, catalog, tx, ctx))
+                .expect("無法建立解碼執行緒");
+        }
+        Self { shared, rx }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.shared.gen.load(Ordering::Relaxed)
+    }
+
+    /// 換資料夾：作廢所有排隊中的縮圖工作，回傳新的世代號。
+    pub fn next_generation(&self) -> u64 {
+        let gen = self.shared.gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.shared.queues.lock().unwrap().thumb.clear();
+        gen
+    }
+
+    /// 排入一批縮圖工作；`paths` 依畫面順序，排在前面的先做，且整批優先於更早的批次。
+    pub fn request_thumbs(&self, paths: Vec<(PathBuf, Tier)>) {
+        if paths.is_empty() {
+            return;
+        }
+        let gen = self.generation();
+        let mut q = self.shared.queues.lock().unwrap();
+        q.thumb.extend(paths.into_iter().rev().map(|(p, tier)| (p, tier, gen)));
+        drop(q);
+        self.shared.wake.notify_all();
+    }
+
+    /// 設定目前想要的全圖（依優先順序）。排隊中但不再需要的會被丟掉。
+    pub fn set_full_wanted(&self, paths: Vec<PathBuf>, max_side: u32) {
+        let mut q = self.shared.queues.lock().unwrap();
+        q.max_side = max_side;
+        q.full = paths.into_iter().filter(|p| !q.inflight.contains(p)).collect();
+        drop(q);
+        self.shared.wake.notify_all();
+    }
+
+    pub fn poll(&self) -> Vec<Loaded> {
+        self.rx.try_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 第一次建兩級縮圖_之後兩級都命中快取_檔案改過會重建() {
+        let dir = std::env::temp_dir().join(format!("hosee-loader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let catalog = Catalog::open(&dir.join("catalog.db")).unwrap();
+
+        // 3000x1500 的橫幅圖：大縮圖 1024x512、小縮圖 256x128
+        let file = dir.join("wide.png");
+        image::RgbImage::from_fn(3000, 1500, |x, _| image::Rgb([(x % 256) as u8, 80, 160])).save(&file).unwrap();
+
+        let (thumb, orig, cached) = load_or_make_thumb(&catalog, &file, Tier::Small).unwrap();
+        assert_eq!((thumb.width(), thumb.height()), (256, 128));
+        assert_eq!(orig, (3000, 1500));
+        assert!(!cached);
+        // 要小的時候就順便把大的做好了，所以大的第一次要就是命中
+        let (thumb, orig, cached) = load_or_make_thumb(&catalog, &file, Tier::Large).unwrap();
+        assert_eq!((thumb.width(), thumb.height()), (1024, 512));
+        assert_eq!(orig, (3000, 1500));
+        assert!(cached);
+        assert!(load_or_make_thumb(&catalog, &file, Tier::Small).unwrap().2);
+        assert_eq!(catalog.stats().unwrap().thumbs, 2);
+
+        // 內容換掉（大小不同）後，兩級舊縮圖都不能再用
+        image::RgbImage::from_pixel(1500, 3000, image::Rgb([9, 9, 9])).save(&file).unwrap();
+        let (thumb, orig, cached) = load_or_make_thumb(&catalog, &file, Tier::Large).unwrap();
+        assert_eq!((thumb.width(), thumb.height()), (512, 1024));
+        assert_eq!(orig, (1500, 3000));
+        assert!(!cached);
+        let (thumb, _, cached) = load_or_make_thumb(&catalog, &file, Tier::Small).unwrap();
+        assert_eq!((thumb.width(), thumb.height()), (128, 256));
+        assert!(cached);
+        assert_eq!(catalog.stats().unwrap().thumbs, 2);
+
+        // 比縮圖還小的圖不放大
+        let tiny = dir.join("tiny.bmp");
+        image::RgbImage::from_pixel(40, 30, image::Rgb([1, 2, 3])).save(&tiny).unwrap();
+        let (thumb, ..) = load_or_make_thumb(&catalog, &tiny, Tier::Large).unwrap();
+        assert_eq!((thumb.width(), thumb.height()), (40, 30));
+
+        // 不是影像的檔案要回錯誤，不能當掉
+        let bogus = dir.join("bogus.jpg");
+        std::fs::write(&bogus, b"not an image").unwrap();
+        assert!(load_or_make_thumb(&catalog, &bogus, Tier::Small).is_err());
+        assert!(load_or_make_thumb(&catalog, &dir.join("missing.jpg"), Tier::Small).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 依顯示大小選縮圖級別() {
+        assert_eq!(Tier::for_display(160.0), Tier::Small);
+        assert_eq!(Tier::for_display(256.0), Tier::Small);
+        assert_eq!(Tier::for_display(290.0), Tier::Small);
+        assert_eq!(Tier::for_display(300.0), Tier::Large);
+        assert_eq!(Tier::for_display(1024.0), Tier::Large);
+        assert_eq!((Tier::Small.side(), Tier::Large.side()), (256, 1024));
+        assert!(Tier::Small < Tier::Large);
+    }
+}

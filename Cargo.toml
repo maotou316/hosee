@@ -1,0 +1,27 @@
+[package]
+name = "hosee"
+version = "0.1.0"
+edition = "2021"
+description = "仿 ACDSee 架構的看圖軟體：縮圖目錄資料庫、背景解碼、預讀快取、快速檢視"
+
+[dependencies]
+eframe = "0.31"
+image = { version = "0.25", default-features = false, features = [
+    "jpeg", "png", "gif", "bmp", "tiff", "webp", "ico", "tga", "pnm", "qoi", "hdr", "dds", "rayon",
+] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+kamadak-exif = "0.6"
+trash = "5"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+anyhow = "1"
+jpeg-decoder = "0.3"
+
+# 影像解碼在未最佳化時慢到無法使用，所以連 dev 也把相依套件開到 O3
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
