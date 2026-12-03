@@ -1543,10 +1543,9 @@ impl App {
         };
         let what = op.describe();
         let moved = if let Undo::Moved(list) = &op { list.clone() } else { Vec::new() };
-        // 失敗時放回去，解除鎖定後還能再按一次
+        // 失敗時不丟（旋轉存回的備份可能是原檔唯一的一份），改放到堆疊最底下：
+        // 更早的操作照樣能復原，這一筆排到最後還能再試
         let retry = (op.clone(), ratings.clone());
-        // 只有暫時性的錯誤（檔案被鎖住、權限不足）才留著重試；找不到之類永遠不會成功的就丟掉，
-        // 免得卡在最上面，更早的操作都復原不了
         match op.revert() {
             Ok(_) => {
                 // 評等與縮圖跟著搬回去；刪除前的評等補回來
@@ -1559,13 +1558,8 @@ impl App {
                 self.status = format!("已復原：{what}");
             }
             Err(e) => {
-                if fileops::is_transient(&e) {
-                    self.status = format!("無法復原「{what}」：{e:#}（檔案可能被其他程式使用中，稍後再按一次 Ctrl+Z）");
-                    self.undo.push(retry);
-                } else {
-                    self.status = format!("無法復原「{what}」，已略過這一筆：{e:#}");
-                    retry.0.discard();
-                }
+                self.status = format!("無法復原「{what}」：{e:#}（這一筆先跳過，其他操作復原完會再輪到它）");
+                self.undo.insert(0, retry);
             }
         }
         self.tree_children.clear();
