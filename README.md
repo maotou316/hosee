@@ -38,6 +38,8 @@ cargo test --release
 
 ## 使用方式
 
+以下範例的 `hosee` 指的是 `.\target\release\hosee.exe`（或把該資料夾加進 `PATH`）。
+
 ```powershell
 hosee                          # 管理模式，開上次的資料夾
 hosee D:\photos                # 管理模式，開指定資料夾
@@ -104,7 +106,7 @@ hosee --help                   # 顯示用法
 
 目錄資料庫：`%LOCALAPPDATA%\hosee\catalog.db`，存放縮圖快取、評等與設定（上次開的資料夾、縮圖大小等）。
 
-刪掉它只會失去縮圖快取與評等，**不影響任何圖檔**。
+刪掉它只會失去縮圖快取、評等與設定，**不影響任何圖檔**。
 
 ## 程式結構
 
