@@ -144,7 +144,8 @@ pub struct App {
     show_info: bool,
 
     info_cache: Option<(PathBuf, Vec<(String, String)>)>,
-    confirm_delete: Option<Vec<PathBuf>>,
+    /// 待確認刪除的目標與它是不是資料夾（開確認框當下記下，之後切目錄也不會判斷錯）
+    confirm_delete: Option<Vec<(PathBuf, bool)>>,
     status: String,
     last_title: String,
 }
@@ -794,6 +795,26 @@ impl App {
             self.status = format!("刪除失敗：{e}");
             return;
         }
+        self.status = format!("已將 {} 個項目移到資源回收筒", paths.len());
+        self.forget_deleted(&paths);
+    }
+
+    /// 免確認刪空資料夾：用 `remove_dir`，資料夾在這之間被放進東西就會失敗，不會連內容一起刪。
+    /// 刪不掉的（已不是空的、讀不到）改走確認框。
+    fn delete_empty_dirs(&mut self, paths: Vec<PathBuf>) {
+        let (done, failed): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| std::fs::remove_dir(p).is_ok());
+        if !done.is_empty() {
+            self.status = format!("已刪除 {} 個空資料夾", done.len());
+            self.forget_deleted(&done);
+        }
+        if !failed.is_empty() {
+            self.empty_dirs.retain(|d| !failed.contains(d));
+            self.confirm_delete = Some(failed.into_iter().map(|p| (p, true)).collect());
+        }
+    }
+
+    /// 已刪掉的項目從清單、快取移除，並選取補上來的那格。
+    fn forget_deleted(&mut self, paths: &[PathBuf]) {
         let gone: HashSet<&PathBuf> = paths.iter().collect();
         // 刪掉的第一格位置，刪完後選它後面補上來的那格
         let first = self
@@ -808,15 +829,15 @@ impl App {
         self.all_files.retain(|f| !gone.contains(&f.path));
         self.files.retain(|f| !gone.contains(&f.path));
         if self.subdirs.len() != dirs_before {
-            // 左側樹狀列下次展開時重讀
+            // 左側樹狀列下次展開時重讀：目前目錄，以及被刪資料夾（含底下各層）的快取
             self.tree_children.remove(&self.dir);
+            self.tree_children.retain(|k, _| !paths.iter().any(|g| k.starts_with(g)));
         }
-        for path in &paths {
+        for path in paths {
             let _ = self.catalog.remove(path);
             self.thumbs.remove(path);
             self.fulls.remove(path);
         }
-        self.status = format!("已將 {} 個項目移到資源回收筒", paths.len());
         let total = self.subdirs.len() + self.files.len();
         self.select_one(total.checked_sub(1).map(|last| first.min(last)));
         self.scroll_to_sel = true;
@@ -976,7 +997,7 @@ impl App {
             self.set_fullscreen(ctx, !self.fullscreen);
         }
         if pressed(Key::Delete) {
-            self.confirm_delete = self.current_file().map(|f| vec![f.path.clone()]);
+            self.confirm_delete = self.current_file().map(|f| vec![(f.path.clone(), false)]);
         }
         if pressed(Key::Escape) || pressed(Key::Enter) {
             self.leave_view(ctx);
@@ -1053,9 +1074,16 @@ impl App {
             let paths = self.picked_paths();
             if !paths.is_empty() && paths.iter().all(|p| self.empty_dirs.contains(p)) {
                 // 只選了空資料夾：沒東西會丟，不必確認
-                self.delete_many(paths);
+                self.delete_empty_dirs(paths);
             } else if !paths.is_empty() {
-                self.confirm_delete = Some(paths);
+                let targets = paths
+                    .into_iter()
+                    .map(|p| {
+                        let is_dir = self.subdirs.contains(&p);
+                        (p, is_dir)
+                    })
+                    .collect();
+                self.confirm_delete = Some(targets);
             }
         }
     }
@@ -1678,11 +1706,12 @@ impl App {
     }
 
     fn ui_confirm_delete(&mut self, ctx: &egui::Context) {
-        let Some(paths) = self.confirm_delete.clone() else {
+        let Some(targets) = self.confirm_delete.clone() else {
             return;
         };
+        let dir_count = targets.iter().filter(|(_, is_dir)| *is_dir).count();
+        let paths: Vec<PathBuf> = targets.into_iter().map(|(p, _)| p).collect();
         let mut decision = None;
-        let dir_count = paths.iter().filter(|p| self.subdirs.contains(p)).count();
         egui::Window::new("刪除")
             .collapsible(false)
             .resizable(false)
