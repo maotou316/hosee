@@ -146,28 +146,13 @@ pub struct App {
     info_cache: Option<(PathBuf, Vec<(String, String)>)>,
     /// 等待確認的永久刪除（Shift+Delete）；一般 Delete 直接進資源回收筒，不必確認
     confirm_delete: Option<Vec<PathBuf>>,
+    /// 刪除鍵按下後還沒放開：按住時的鍵盤連發不再刪下一張
+    delete_held: bool,
     status: String,
     last_title: String,
 }
 
 // ───────────────────────── 純函式 ─────────────────────────
-
-/// 這一格按的刪除鍵：`Some(false)` 是 Delete（進資源回收筒），`Some(true)` 是 Shift+Delete（永久刪除）。
-fn delete_key(ctx: &egui::Context) -> Option<bool> {
-    ctx.input(|i| {
-        // Windows 上 egui-winit 把 Shift+Delete 當成「剪下」，只送出 Event::Cut、不送 Delete 按鍵；
-        // Ctrl+X 也是 Event::Cut，靠「有 Shift、沒有 Ctrl」分辨
-        let shift_delete_as_cut =
-            i.modifiers.shift && !i.modifiers.command && i.events.iter().any(|e| matches!(e, egui::Event::Cut));
-        if shift_delete_as_cut || (i.modifiers.shift && i.key_pressed(Key::Delete)) {
-            Some(true)
-        } else if i.key_pressed(Key::Delete) {
-            Some(false)
-        } else {
-            None
-        }
-    })
-}
 
 /// 刪除檔案或資料夾：`permanent` 為真就直接從磁碟移除（資料夾連同內容），否則送進資源回收筒。
 fn remove_paths(paths: &[PathBuf], permanent: bool) -> Result<(), String> {
@@ -521,6 +506,7 @@ impl App {
             show_info: false,
             info_cache: None,
             confirm_delete: None,
+            delete_held: false,
             status: String::new(),
             last_title: String::new(),
         };
@@ -539,6 +525,8 @@ impl App {
     // ── 資料夾 ──
 
     fn load_dir(&mut self, dir: &Path) {
+        // 確認框裡的路徑屬於原本的資料夾，換目錄就作廢
+        self.confirm_delete = None;
         let mut subdirs = Vec::new();
         let mut files = Vec::new();
         let entries = match std::fs::read_dir(dir) {
@@ -954,6 +942,29 @@ impl App {
         })
     }
 
+    /// 這一格按的刪除鍵：`Some(false)` 是 Delete（進資源回收筒），`Some(true)` 是 Shift+Delete（永久刪除）。
+    /// 按住不放的連發只算第一下，放開才能再刪（放開在 `update` 每一格檢查）。
+    fn delete_key(&mut self, ctx: &egui::Context) -> Option<bool> {
+        let request = ctx.input(|i| {
+            // Windows 上 egui-winit 把 Shift+Delete 當成「剪下」，只送出 Event::Cut、不送 Delete 按下（放開仍會送）；
+            // Ctrl+X 也是 Event::Cut，靠「有 Shift、沒有 Ctrl」分辨
+            let shift_delete_as_cut =
+                i.modifiers.shift && !i.modifiers.command && i.events.iter().any(|e| matches!(e, egui::Event::Cut));
+            if shift_delete_as_cut || (i.modifiers.shift && i.key_pressed(Key::Delete)) {
+                Some(true)
+            } else if i.key_pressed(Key::Delete) {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        let request = request.filter(|_| !self.delete_held);
+        if request.is_some() {
+            self.delete_held = true;
+        }
+        request
+    }
+
     fn keys_view(&mut self, ctx: &egui::Context) {
         let pressed = |key: Key| ctx.input(|i| i.key_pressed(key));
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
@@ -1009,7 +1020,7 @@ impl App {
         if pressed(Key::F) || pressed(Key::F11) {
             self.set_fullscreen(ctx, !self.fullscreen);
         }
-        match delete_key(ctx) {
+        match self.delete_key(ctx) {
             Some(false) => {
                 if let Some(path) = self.current_file().map(|f| f.path.clone()) {
                     self.delete_file(ctx, path, false);
@@ -1089,12 +1100,13 @@ impl App {
                 self.activate(ctx, sel);
             }
         }
-        if let Some(permanent) = delete_key(ctx) {
+        if let Some(permanent) = self.delete_key(ctx) {
             let paths = self.picked_paths();
             if paths.is_empty() {
                 return;
             }
-            if !permanent || paths.iter().all(|p| self.empty_dirs.contains(p)) {
+            // 灰色標示是開資料夾當下算的，之後可能被別的程式放進東西，按鍵當下再確認一次真的是空的
+            if !permanent || paths.iter().all(|p| self.empty_dirs.contains(p) && is_empty_dir(p)) {
                 // Delete 進資源回收筒救得回來，不必確認；只選了空資料夾時沒東西會丟，永久刪除也免確認
                 self.delete_many(paths, permanent);
             } else {
@@ -1725,7 +1737,7 @@ impl App {
             return;
         };
         let mut decision = None;
-        let dir_count = paths.iter().filter(|p| self.subdirs.contains(p)).count();
+        let dir_count = paths.iter().filter(|p| p.is_dir()).count();
         egui::Window::new("刪除")
             .collapsible(false)
             .resizable(false)
@@ -1816,6 +1828,15 @@ impl eframe::App for App {
         if confirming {
             self.ui_confirm_delete(ctx);
         }
+        // 放開刪除鍵（或視窗失焦）才解除連發鎖；放在按鍵處理之後，同一格按下又放開也不會卡住，
+        // 確認框開著、沒處理按鍵時放開也照樣解除
+        if ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(e, egui::Event::Key { key: Key::Delete, pressed: false, .. } | egui::Event::WindowFocused(false))
+            })
+        }) {
+            self.delete_held = false;
+        }
 
         let title = match self.mode {
             Mode::View => match self.files.get(self.view_idx) {
@@ -1846,6 +1867,7 @@ mod tests {
     #[test]
     fn 永久刪除直接移除檔案與整個資料夾() {
         let root = std::env::temp_dir().join(format!("hosee_rm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("子資料夾");
         std::fs::create_dir_all(dir.join("更深")).unwrap();
         std::fs::write(dir.join("更深").join("a.jpg"), b"x").unwrap();
