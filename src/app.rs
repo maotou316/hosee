@@ -154,20 +154,34 @@ pub struct App {
 
 // ───────────────────────── 純函式 ─────────────────────────
 
-/// 刪除檔案或資料夾：`permanent` 為真就直接從磁碟移除（資料夾連同內容），否則送進資源回收筒。
-fn remove_paths(paths: &[PathBuf], permanent: bool) -> Result<(), String> {
-    if !permanent {
+/// 刪除方式
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// 送進資源回收筒
+    Trash,
+    /// 直接從磁碟移除，資料夾連同內容
+    Permanent,
+    /// 只移除空資料夾：不經確認用，資料夾裡若剛好被放進東西就失敗，不會整個清掉
+    EmptyDirs,
+}
+
+fn remove_paths(paths: &[PathBuf], how: Removal) -> Result<(), String> {
+    if how == Removal::Trash {
         return trash::delete_all(paths).map_err(|e| e.to_string());
     }
     for path in paths {
-        let result = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+        let result = match how {
+            Removal::EmptyDirs => std::fs::remove_dir(path),
+            _ if path.is_dir() => std::fs::remove_dir_all(path),
+            _ => std::fs::remove_file(path),
+        };
         result.map_err(|e| format!("{}：{e}", path.display()))?;
     }
     Ok(())
 }
 
-fn removed_word(permanent: bool) -> &'static str {
-    if permanent { "永久刪除" } else { "移到資源回收筒" }
+fn removed_word(how: Removal) -> &'static str {
+    if how == Removal::Trash { "移到資源回收筒" } else { "永久刪除" }
 }
 
 /// 自然排序：數字段照數值比（`2.jpg` 排在 `10.jpg` 前面），其餘不分大小寫。
@@ -807,8 +821,8 @@ impl App {
     }
 
     /// 管理模式的刪除（檔案與子資料夾都可以）：一次刪完，清單也只整理一次。
-    fn delete_many(&mut self, paths: Vec<PathBuf>, permanent: bool) {
-        if let Err(e) = remove_paths(&paths, permanent) {
+    fn delete_many(&mut self, paths: Vec<PathBuf>, how: Removal) {
+        if let Err(e) = remove_paths(&paths, how) {
             // 可能只刪了一部分，重讀資料夾才知道還剩哪些
             let dir = self.dir.clone();
             self.tree_children.remove(&dir);
@@ -838,14 +852,14 @@ impl App {
             self.thumbs.remove(path);
             self.fulls.remove(path);
         }
-        self.status = format!("已將 {} 個項目{}", paths.len(), removed_word(permanent));
+        self.status = format!("已將 {} 個項目{}", paths.len(), removed_word(how));
         let total = self.subdirs.len() + self.files.len();
         self.select_one(total.checked_sub(1).map(|last| first.min(last)));
         self.scroll_to_sel = true;
     }
 
-    fn delete_file(&mut self, ctx: &egui::Context, path: PathBuf, permanent: bool) {
-        if let Err(e) = remove_paths(std::slice::from_ref(&path), permanent) {
+    fn delete_file(&mut self, ctx: &egui::Context, path: PathBuf, how: Removal) {
+        if let Err(e) = remove_paths(std::slice::from_ref(&path), how) {
             self.status = format!("刪除失敗：{e}");
             return;
         }
@@ -856,7 +870,7 @@ impl App {
         self.files.retain(|f| f.path != path);
         self.thumbs.remove(&path);
         self.fulls.remove(&path);
-        self.status = format!("已{}：{}", removed_word(permanent), path.display());
+        self.status = format!("已{}：{}", removed_word(how), path.display());
 
         if self.files.is_empty() {
             self.select_one(None);
@@ -1023,7 +1037,7 @@ impl App {
         match self.delete_key(ctx) {
             Some(false) => {
                 if let Some(path) = self.current_file().map(|f| f.path.clone()) {
-                    self.delete_file(ctx, path, false);
+                    self.delete_file(ctx, path, Removal::Trash);
                 }
             }
             Some(true) => self.confirm_delete = self.current_file().map(|f| vec![f.path.clone()]),
@@ -1106,9 +1120,12 @@ impl App {
                 return;
             }
             // 灰色標示是開資料夾當下算的，之後可能被別的程式放進東西，按鍵當下再確認一次真的是空的
-            if !permanent || paths.iter().all(|p| self.empty_dirs.contains(p) && is_empty_dir(p)) {
-                // Delete 進資源回收筒救得回來，不必確認；只選了空資料夾時沒東西會丟，永久刪除也免確認
-                self.delete_many(paths, permanent);
+            if !permanent {
+                // Delete 進資源回收筒救得回來，不必確認
+                self.delete_many(paths, Removal::Trash);
+            } else if paths.iter().all(|p| self.empty_dirs.contains(p) && is_empty_dir(p)) {
+                // 只選了空資料夾時沒東西會丟，永久刪除也免確認
+                self.delete_many(paths, Removal::EmptyDirs);
             } else {
                 self.confirm_delete = Some(paths);
             }
@@ -1780,19 +1797,19 @@ impl App {
             Some(true) => {
                 self.confirm_delete = None;
                 match <[PathBuf; 1]>::try_from(paths) {
-                    Ok([path]) if dir_count == 0 => self.delete_file(ctx, path, true),
+                    Ok([path]) if dir_count == 0 => self.delete_file(ctx, path, Removal::Permanent),
                     Ok([path]) => {
                         if self.mode == Mode::View {
                             self.leave_view(ctx);
                         }
-                        self.delete_many(vec![path], true);
+                        self.delete_many(vec![path], Removal::Permanent);
                     }
                     Err(paths) => {
                         // 多選刪除只屬於管理模式；確認框開著時若被拖放等操作帶進檢視模式，先退回來
                         if self.mode == Mode::View {
                             self.leave_view(ctx);
                         }
-                        self.delete_many(paths, true);
+                        self.delete_many(paths, Removal::Permanent);
                     }
                 }
             }
@@ -1873,10 +1890,19 @@ mod tests {
         std::fs::write(dir.join("更深").join("a.jpg"), b"x").unwrap();
         let file = root.join("b.jpg");
         std::fs::write(&file, b"y").unwrap();
-        remove_paths(&[file.clone(), dir.clone()], true).unwrap();
+        remove_paths(&[file.clone(), dir.clone()], Removal::Permanent).unwrap();
         assert!(!file.exists() && !dir.exists());
         // 已經不存在的路徑要回報失敗，不能默默當成功
-        assert!(remove_paths(&[file], true).is_err());
+        assert!(remove_paths(&[file], Removal::Permanent).is_err());
+        // 免確認的空資料夾刪除遇到有內容的資料夾要失敗，不能整個清掉
+        let full = root.join("有東西");
+        std::fs::create_dir_all(&full).unwrap();
+        std::fs::write(full.join("c.jpg"), b"z").unwrap();
+        assert!(remove_paths(std::slice::from_ref(&full), Removal::EmptyDirs).is_err());
+        assert!(full.join("c.jpg").exists());
+        std::fs::remove_file(full.join("c.jpg")).unwrap();
+        remove_paths(std::slice::from_ref(&full), Removal::EmptyDirs).unwrap();
+        assert!(!full.exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
