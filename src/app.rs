@@ -418,6 +418,11 @@ pub struct App {
     tree_focus: bool,
     status: String,
     last_title: String,
+    /// OTA 更新：背景檢查／下載，`update_window` 是更新視窗開著沒
+    updater: crate::update::Updater,
+    update_window: bool,
+    /// 啟動時的自動檢查：沒有新版就安靜結束，不開視窗
+    update_silent: bool,
 
     /// 依日期分組顯示（排序是修改日期或拍攝日期時才有作用）
     group_by_date: bool,
@@ -820,6 +825,9 @@ impl App {
             tree_focus: false,
             status: String::new(),
             last_title: String::new(),
+            updater: crate::update::Updater::new(cc.egui_ctx.clone()),
+            update_window: false,
+            update_silent: false,
             group_by_date: false,
             layout: GridLayout::default(),
             undo: Vec::new(),
@@ -845,6 +853,11 @@ impl App {
             .unwrap_or_default();
         // 上次留下的復原備份已經用不到了
         fileops::clean_stale_backups();
+        // 只有發佈版才在啟動時自動檢查，開發與測試時不連網
+        if !cfg!(debug_assertions) && app.auto_update_enabled() && std::env::var_os("HOSEE_NO_UPDATE").is_none() {
+            app.update_silent = true;
+            app.updater.check();
+        }
 
         match start {
             Some(path) if archive::is_archive(&path) => app.load_dir(&path),
@@ -2226,6 +2239,139 @@ impl App {
                 ui.close_menu();
             }
         }
+        if crate::update::ASSET_SUFFIX.is_some() {
+            ui.separator();
+            if item(ui, !self.updater.busy(), "檢查更新…", "") {
+                self.update_silent = false;
+                self.update_window = true;
+                self.updater.check();
+                ui.close_menu();
+            }
+            let mut auto = self.auto_update_enabled();
+            if ui.checkbox(&mut auto, "啟動時自動檢查更新").changed() {
+                self.catalog.set_config("auto_update", if auto { "1" } else { "0" });
+            }
+        }
+    }
+
+    fn auto_update_enabled(&self) -> bool {
+        self.catalog.get_config("auto_update").as_deref() != Some("0")
+    }
+
+    /// 更新視窗：檢查結果、下載進度、裝好後重新啟動
+    fn ui_update(&mut self, ctx: &egui::Context) {
+        use crate::update::{State, CURRENT_VERSION};
+        let state = self.updater.state();
+        if self.update_silent {
+            match &state {
+                State::Checking | State::Idle => return,
+                // 使用者選過「略過這個版本」的就不再自動跳出來
+                State::Available(release) if self.catalog.get_config("update_skip").as_deref() != Some(release.version.as_str()) => {
+                    self.update_silent = false;
+                    self.update_window = true;
+                }
+                _ => {
+                    self.update_silent = false;
+                    self.updater.reset();
+                    return;
+                }
+            }
+        }
+        if !self.update_window {
+            return;
+        }
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new("軟體更新")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(380.0);
+                match state {
+                    State::Idle | State::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("正在檢查更新…");
+                        });
+                    }
+                    State::UpToDate => {
+                        ui.label(format!("目前的 v{CURRENT_VERSION} 已是最新版本。"));
+                        ui.add_space(6.0);
+                        if ui.button("關閉").clicked() {
+                            close = true;
+                        }
+                    }
+                    State::Available(release) => {
+                        ui.label(RichText::new(format!("發現新版 v{}", release.version)).strong().size(16.0));
+                        ui.label(format!("目前版本 v{CURRENT_VERSION}，下載大小 {}", format_size(release.size)));
+                        if !release.notes.is_empty() {
+                            ui.add_space(4.0);
+                            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                                ui.label(&release.notes);
+                            });
+                        }
+                        if !release.page_url.is_empty() {
+                            ui.hyperlink_to("在 GitHub 查看版本說明", &release.page_url);
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("下載並更新").clicked() {
+                                self.updater.apply(release.clone());
+                            }
+                            if ui.button("略過這個版本").clicked() {
+                                self.catalog.set_config("update_skip", &release.version);
+                                close = true;
+                            }
+                            if ui.button("稍後").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    State::Downloading { done, total } => {
+                        ui.label("正在下載新版…");
+                        let fraction = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                        ui.add(egui::ProgressBar::new(fraction).show_percentage());
+                        ui.weak(format!("{} / {}", format_size(done), format_size(total)));
+                    }
+                    State::Installed(version) => {
+                        ui.label(format!("已更新到 v{version}，重新啟動後生效。"));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("立即重新啟動").clicked() {
+                                match crate::update::restart() {
+                                    Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                                    Err(e) => self.status = format!("{e:#}"),
+                                }
+                            }
+                            if ui.button("稍後").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    State::Failed(error) => {
+                        ui.colored_label(Color32::from_rgb(255, 120, 100), format!("更新失敗：{error}"));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("重試").clicked() {
+                                self.updater.check();
+                            }
+                            if ui.button("關閉").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                }
+            });
+        // 下載中不能關掉視窗，免得不知道進度；裝好還沒重新啟動的狀態要留著，再打開還看得到
+        if (!open || close) && !self.updater.busy() {
+            self.update_window = false;
+            if !matches!(self.updater.state(), State::Installed(_)) {
+                self.updater.reset();
+            }
+        }
     }
 
     fn ui_toolbar(&mut self, ui: &mut egui::Ui) {
@@ -3353,6 +3499,7 @@ impl eframe::App for App {
         }
         self.ui_transfer(ctx);
         self.ui_rename(ctx);
+        self.ui_update(ctx);
         self.finish_drag(ctx);
         // 放開刪除鍵（或視窗失焦）才解除連發鎖；放在按鍵處理之後，同一格按下又放開也不會卡住，
         // 確認框開著、沒處理按鍵時放開也照樣解除
