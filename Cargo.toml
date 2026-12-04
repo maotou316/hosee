@@ -1,6 +1,6 @@
 [package]
 name = "hosee"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "仿 ACDSee 架構的看圖軟體：縮圖目錄資料庫、背景解碼、預讀快取、快速檢視"
 
