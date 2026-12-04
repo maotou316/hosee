@@ -24,7 +24,7 @@
 
 **推論**：把「看一張圖」做成獨立小程式，是它開圖快的主因——不必載入 58 MB 的主程式與資料庫。
 
-**hosee 對應**：`hosee <影像檔>` 直接進檢視模式；`hosee --scan` 是不開視窗的編目工具。
+**hoSee 對應**：`hosee <影像檔>` 直接進檢視模式；`hosee --scan` 是不開視窗的編目工具。
 
 ## 2. 格式支援靠外掛（`.apl` 就是 DLL）
 
@@ -51,7 +51,7 @@ IEP_Init  IEP_GetValidPixelFormats  IEP_ImageEncode(W)  IEP_ImageEncodeStart/Pag
 快速檢視器的字串裡有 `Software\ACD Systems\PlugIns\V2`、`...\V2\Quarantine2`、`InfoCache\General`。
 **推論**：外掛資訊快取在登錄檔，啟動時不必逐一載入所有 DLL；載入時當掉的外掛會被隔離。
 
-**hosee 對應**：`src/decode.rs` 的 `Decoder` trait（`info`／`decode`）加上依副檔名查表；
+**hoSee 對應**：`src/decode.rs` 的 `Decoder` trait（`info`／`decode`）加上依副檔名查表；
 翻圖時用「整條全圖佇列換掉」取代分段取消。
 
 ## 3. 目錄資料庫：一組 FoxPro 表格，縮圖是存在裡面的 JPEG
@@ -82,7 +82,7 @@ Thumb3  asset=6   80x40   size=2559  head=FF D8 FF E1 00 DD 45 78 69 66 00 00 49
 **結論**：第二次進同一個資料夾會瞬間出圖，是因為縮圖早就以 JPEG 存在資料庫裡，
 以 `ASSET_ID` 查得到；資產記著檔案大小與修改時間，用來判斷縮圖是否過期。
 
-**hosee 對應**：`src/catalog.rs` 用同樣的 `folder`／`asset`／`thumb`／`config` 模型，
+**hoSee 對應**：`src/catalog.rs` 用同樣的 `folder`／`asset`／`thumb`／`config` 模型，
 改放單一 SQLite 檔（`%LOCALAPPDATA%\hosee\catalog.db`），縮圖存 256px、1024px 兩級 JPEG（對應 ACDSee 的多張 Thumb 表），
 以（資料夾, 檔名, 大小, 修改時間）判斷是否命中。
 
@@ -96,7 +96,7 @@ Thumb3  asset=6   80x40   size=2559  head=FF D8 FF E1 00 DD 45 78 69 66 00 00 49
 - `VCOMP140`（OpenMP）、`CONCRT140`、`VCAMP140`（C++ AMP）：多執行緒與 GPU 平行運算
 - `mfc140u`：介面框架是 MFC
 
-**hosee 對應**：解碼放背景執行緒（留一顆核心給介面），影像上傳成 GPU 貼圖後由 egui 繪製。未做 ICC 色彩管理。
+**hoSee 對應**：解碼放背景執行緒（留一顆核心給介面），影像上傳成 GPU 貼圖後由 egui 繪製。未做 ICC 色彩管理。
 
 ## 5. AI 功能
 
@@ -104,7 +104,7 @@ Thumb3  asset=6   80x40   size=2559  head=FF D8 FF E1 00 DD 45 78 69 66 00 00 49
 `Face_Detection_v1.enc`、`Face_Recognition_v1.enc`（21 MB）、`Image_Tagging_v1.enc`（217 MB）。
 對應資料庫的 `Face`、`FaceDescriptor`、`KEKeyword1` 表。hosee 沒有做這部分。
 
-## hosee 沒有做的
+## hoSee 沒有做的
 
 PSD 解碼、完整的 RAW 沖印（hosee 只讀內嵌預覽或交給系統）、rar／7z 壓縮檔、影像編輯與沖印、
 ICC 色彩管理、關鍵字／分類／收藏、人臉辨識與 AI 標籤。
