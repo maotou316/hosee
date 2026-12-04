@@ -116,14 +116,14 @@ fn pick_release(json: &str, current: &str, suffix: &str) -> Result<Option<Releas
     }))
 }
 
-/// `body_secs`：讀完整個回應內容的總時限（ureq 沒有閒置逾時，只能給總時間）
-fn agent(body_secs: u64) -> ureq::Agent {
+/// `total_secs`：整個請求（DNS、連線、等回應、讀內容）的總時限；ureq 沒有閒置逾時，只能給總時間
+fn agent(total_secs: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
         .https_only(true)
+        .timeout_global(Some(Duration::from_secs(total_secs)))
         .timeout_connect(Some(Duration::from_secs(10)))
         // 連上了卻不回應（需要先登入的公共網路、卡住的代理）也要結束，不能讓介面一直轉
         .timeout_recv_response(Some(Duration::from_secs(20)))
-        .timeout_recv_body(Some(Duration::from_secs(body_secs)))
         .build()
         .into()
 }
@@ -133,11 +133,13 @@ fn download_secs(size: u64) -> u64 {
     (size / (16 * 1024)).max(300)
 }
 
-/// 把 HTTP 錯誤翻成看得懂的原因，403／404 不要誤報成連不上
-fn http_error(e: ureq::Error, what: &str) -> anyhow::Error {
+/// 把 HTTP 錯誤翻成看得懂的原因，403／404 不要誤報成連不上。
+/// `checking`：是查詢最新版（API）還是下載附件，兩者 403／404 的意思不同
+fn http_error(e: ureq::Error, what: &str, checking: bool) -> anyhow::Error {
     match e {
-        ureq::Error::StatusCode(403 | 429) => anyhow!("GitHub 暫時拒絕查詢（可能是查詢次數超過上限），請稍後再試"),
-        ureq::Error::StatusCode(404) => anyhow!("還沒有發佈任何版本"),
+        ureq::Error::StatusCode(403 | 429) if checking => anyhow!("GitHub 暫時拒絕查詢（可能是查詢次數超過上限），請稍後再試"),
+        ureq::Error::StatusCode(404) if checking => anyhow!("還沒有發佈任何版本"),
+        ureq::Error::StatusCode(404) => anyhow!("{what}失敗：找不到檔案（附件可能已被移除），請稍後再檢查更新"),
         ureq::Error::StatusCode(code) => anyhow!("{what}失敗：伺服器回應 HTTP {code}"),
         ureq::Error::Timeout(_) => anyhow!("{what}逾時，請確認網路後再試"),
         other => anyhow!("{what}失敗：{other}"),
@@ -153,12 +155,13 @@ pub fn check() -> Result<Option<Release>> {
     let Some(suffix) = ASSET_SUFFIX else {
         return Ok(None);
     };
+    clean_stale_temp();
     let mut response = agent(30)
         .get(LATEST_URL)
         .header("User-Agent", &user_agent())
         .header("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| http_error(e, "查詢新版"))?;
+        .map_err(|e| http_error(e, "查詢新版", true))?;
     let json = response.body_mut().read_to_string().context("讀取版本資料失敗")?;
     pick_release(&json, CURRENT_VERSION, suffix)
 }
@@ -182,18 +185,38 @@ impl Drop for Downloaded {
     }
 }
 
-/// 建立新的暫存檔：檔名帶行程編號與時間，已存在就失敗（不沿用別人預先放的檔案）
-fn create_temp(version: &str) -> Result<(PathBuf, std::fs::File)> {
+const TEMP_PREFIX: &str = "hosee-update-";
+
+/// 清掉之前下載到一半就當掉留下的暫存檔；別的視窗正在用的檔案鎖著刪不掉，會自動跳過
+fn clean_stale_temp() {
+    let mine = format!("-{}-", std::process::id());
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(TEMP_PREFIX) && name.ends_with(".exe") && !name.contains(&mine) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// 開檔時只允許別的程式讀取，不能寫入、改名或刪除
+fn locked_options() -> std::fs::OpenOptions {
     let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create_new(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 1;
         options.share_mode(FILE_SHARE_READ);
     }
+    options
+}
+
+/// 建立新的暫存檔：檔名帶行程編號與時間，已存在就失敗（不沿用別人預先放的檔案）
+fn create_temp(version: &str) -> Result<(PathBuf, std::fs::File)> {
+    let mut options = locked_options();
+    options.write(true).create_new(true);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let path = std::env::temp_dir().join(format!("hosee-update-{version}-{}-{stamp}.exe", std::process::id()));
+    let path = std::env::temp_dir().join(format!("{TEMP_PREFIX}{version}-{}-{stamp}.exe", std::process::id()));
     let file = options.open(&path).with_context(|| format!("無法建立 {}", path.display()))?;
     Ok((path, file))
 }
@@ -204,9 +227,12 @@ pub fn download(release: &Release, progress: &dyn Fn(u64, u64)) -> Result<Downlo
         .get(&release.download_url)
         .header("User-Agent", &user_agent())
         .call()
-        .map_err(|e| http_error(e, "下載"))?;
-    let (path, mut file) = create_temp(&release.version)?;
+        .map_err(|e| http_error(e, "下載", false))?;
+    let (path, file) = create_temp(&release.version)?;
+    // 先包起來：中途失敗時 Drop 會關檔並刪掉暫存檔
+    let mut downloaded = Downloaded { path, file: Some(file) };
     let result = (|| -> Result<()> {
+        let file = downloaded.file.as_mut().expect("剛建立的暫存檔");
         let mut reader = response.body_mut().as_reader();
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 64 * 1024];
@@ -232,15 +258,30 @@ pub fn download(release: &Release, progress: &dyn Fn(u64, u64)) -> Result<Downlo
         if actual != release.sha256 {
             bail!("檔案雜湊不符，可能下載損毀或被竄改，已取消更新");
         }
+        // 換成唯讀重開並一直鎖著：換檔時複製新檔不必跟寫入用的代號共用。
+        // 關檔到重開之間檔案可能被動過，所以從重開的代號再算一次雜湊
+        downloaded.file = None;
+        let mut reopened = locked_options().read(true).open(&downloaded.path).context("重新開啟暫存檔失敗")?;
+        let mut hasher = Sha256::new();
+        loop {
+            let n = reopened.read(&mut buf).context("讀取暫存檔失敗")?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        if hex(&hasher.finalize()) != release.sha256 {
+            bail!("暫存檔在驗證後被改動，已取消更新");
+        }
+        downloaded.file = Some(reopened);
         Ok(())
     })();
-    let downloaded = Downloaded { path, file: Some(file) };
     result.map(|()| downloaded)
 }
 
 /// 用下載好的檔案換掉正在執行的自己（Windows 會先把舊檔改名，結束後清掉）
 pub fn install(downloaded: Downloaded) -> Result<()> {
-    // self_replace 只用讀取的方式複製新檔，暫存檔開著也不影響
+    // self_replace 只用讀取的方式複製新檔，暫存檔以唯讀鎖著也不影響
     self_replace::self_replace(&downloaded.path).context("替換執行檔失敗（可能沒有寫入權限）")
 }
 
