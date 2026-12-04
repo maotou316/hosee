@@ -124,6 +124,7 @@ fn main() -> Result<()> {
         }
     }
 
+    update::wait_for_previous();
     let start = args.first().map(|a| absolute(a));
     let catalog = Arc::new(Catalog::open(&Catalog::default_path())?);
 

@@ -2241,10 +2241,19 @@ impl App {
         }
         if crate::update::ASSET_SUFFIX.is_some() {
             ui.separator();
-            if item(ui, !self.updater.busy(), "檢查更新…", "") {
+            let (label, recheck) = match self.updater.state() {
+                // 正在檢查／下載或已裝好等重新啟動：只把視窗叫出來看，不重查（重查會蓋掉「已裝好」又下載一次）
+                crate::update::State::Checking => ("正在檢查更新…", false),
+                crate::update::State::Downloading { .. } => ("正在下載更新…", false),
+                crate::update::State::Installed(_) => ("更新已裝好，重新啟動…", false),
+                _ => ("檢查更新…", true),
+            };
+            if item(ui, true, label, "") {
                 self.update_silent = false;
                 self.update_window = true;
-                self.updater.check();
+                if recheck {
+                    self.updater.check();
+                }
                 ui.close_menu();
             }
             let mut auto = self.auto_update_enabled();

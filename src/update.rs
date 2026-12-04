@@ -1,12 +1,12 @@
 //! OTA 自動更新：查 GitHub Releases 最新版，下載對應平台的執行檔、驗證 SHA-256，
 //! 換掉正在執行的自己，再重新啟動。
 //!
-//! 發佈端的約定（`.github/workflows/release.yml` 會照這個產生）：
+//! 發佈端的約定（手動發版，流程見 `.claude/rules/發版流程.md`）：
 //! - tag 叫 `v<版本>`，跟 Cargo.toml 的版本一致
 //! - 附件叫 `hosee-<版本>-windows-x64.exe`，GitHub 會自動算附件的 `digest`（sha256）
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -116,12 +116,32 @@ fn pick_release(json: &str, current: &str, suffix: &str) -> Result<Option<Releas
     }))
 }
 
-fn agent() -> ureq::Agent {
+/// `body_secs`：讀完整個回應內容的總時限（ureq 沒有閒置逾時，只能給總時間）
+fn agent(body_secs: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .https_only(true)
         .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_recv_body(Some(Duration::from_secs(300)))
+        // 連上了卻不回應（需要先登入的公共網路、卡住的代理）也要結束，不能讓介面一直轉
+        .timeout_recv_response(Some(Duration::from_secs(20)))
+        .timeout_recv_body(Some(Duration::from_secs(body_secs)))
         .build()
         .into()
+}
+
+/// 下載時限：以每秒 16 KB 的慢速網路估算，至少 5 分鐘
+fn download_secs(size: u64) -> u64 {
+    (size / (16 * 1024)).max(300)
+}
+
+/// 把 HTTP 錯誤翻成看得懂的原因，403／404 不要誤報成連不上
+fn http_error(e: ureq::Error, what: &str) -> anyhow::Error {
+    match e {
+        ureq::Error::StatusCode(403 | 429) => anyhow!("GitHub 暫時拒絕查詢（可能是查詢次數超過上限），請稍後再試"),
+        ureq::Error::StatusCode(404) => anyhow!("還沒有發佈任何版本"),
+        ureq::Error::StatusCode(code) => anyhow!("{what}失敗：伺服器回應 HTTP {code}"),
+        ureq::Error::Timeout(_) => anyhow!("{what}逾時，請確認網路後再試"),
+        other => anyhow!("{what}失敗：{other}"),
+    }
 }
 
 fn user_agent() -> String {
@@ -133,12 +153,12 @@ pub fn check() -> Result<Option<Release>> {
     let Some(suffix) = ASSET_SUFFIX else {
         return Ok(None);
     };
-    let mut response = agent()
+    let mut response = agent(30)
         .get(LATEST_URL)
         .header("User-Agent", &user_agent())
         .header("Accept", "application/vnd.github+json")
         .call()
-        .context("連不上 GitHub")?;
+        .map_err(|e| http_error(e, "查詢新版"))?;
     let json = response.body_mut().read_to_string().context("讀取版本資料失敗")?;
     pick_release(&json, CURRENT_VERSION, suffix)
 }
@@ -147,16 +167,46 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// 下載好、驗證過的新版執行檔。持有期間檔案開著且不允許別的程式寫入或刪除，
+/// 驗證完到換檔之間內容不會被調包；丟掉時刪除暫存檔。
+pub struct Downloaded {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl Drop for Downloaded {
+    fn drop(&mut self) {
+        // 先關檔：自己開著沒有開放刪除，不關就刪不掉
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// 建立新的暫存檔：檔名帶行程編號與時間，已存在就失敗（不沿用別人預先放的檔案）
+fn create_temp(version: &str) -> Result<(PathBuf, std::fs::File)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("hosee-update-{version}-{}-{stamp}.exe", std::process::id()));
+    let file = options.open(&path).with_context(|| format!("無法建立 {}", path.display()))?;
+    Ok((path, file))
+}
+
 /// 下載到暫存檔並驗證大小與 SHA-256；`progress(已下載, 總共)`
-pub fn download(release: &Release, progress: &dyn Fn(u64, u64)) -> Result<PathBuf> {
-    let mut response = agent()
+pub fn download(release: &Release, progress: &dyn Fn(u64, u64)) -> Result<Downloaded> {
+    let mut response = agent(download_secs(release.size))
         .get(&release.download_url)
         .header("User-Agent", &user_agent())
         .call()
-        .context("下載失敗")?;
-    let path = std::env::temp_dir().join(format!("hosee-update-{}.exe", release.version));
+        .map_err(|e| http_error(e, "下載"))?;
+    let (path, mut file) = create_temp(&release.version)?;
     let result = (|| -> Result<()> {
-        let mut file = std::fs::File::create(&path).with_context(|| format!("無法建立 {}", path.display()))?;
         let mut reader = response.body_mut().as_reader();
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 64 * 1024];
@@ -184,28 +234,47 @@ pub fn download(release: &Release, progress: &dyn Fn(u64, u64)) -> Result<PathBu
         }
         Ok(())
     })();
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&path);
-        return Err(e);
-    }
-    Ok(path)
+    let downloaded = Downloaded { path, file: Some(file) };
+    result.map(|()| downloaded)
 }
 
 /// 用下載好的檔案換掉正在執行的自己（Windows 會先把舊檔改名，結束後清掉）
-pub fn install(downloaded: &Path) -> Result<()> {
-    let result = self_replace::self_replace(downloaded).context("替換執行檔失敗（可能沒有寫入權限）");
-    let _ = std::fs::remove_file(downloaded);
-    result
+pub fn install(downloaded: Downloaded) -> Result<()> {
+    // self_replace 只用讀取的方式複製新檔，暫存檔開著也不影響
+    self_replace::self_replace(&downloaded.path).context("替換執行檔失敗（可能沒有寫入權限）")
 }
 
-/// 用同樣的參數重新啟動新版
+/// 重新啟動時，新行程要等舊行程結束才開資料庫、清備份，免得兩邊同時寫
+const WAIT_PID_ENV: &str = "HOSEE_WAIT_PID";
+
+/// 用同樣的參數啟動新版；呼叫端接著要關掉自己
 pub fn restart() -> Result<()> {
     let exe = std::env::current_exe().context("找不到執行檔位置")?;
     std::process::Command::new(exe)
         .args(std::env::args_os().skip(1))
+        .env(WAIT_PID_ENV, std::process::id().to_string())
         .spawn()
         .context("重新啟動失敗")?;
     Ok(())
+}
+
+/// 程式一開始呼叫：如果是更新後重新啟動的，先等舊版行程結束（最多 15 秒）
+pub fn wait_for_previous() {
+    let Some(pid) = std::env::var(WAIT_PID_ENV).ok().and_then(|v| v.parse::<u32>().ok()) else {
+        return;
+    };
+    std::env::remove_var(WAIT_PID_ENV);
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            WaitForSingleObject(handle, 15_000);
+            let _ = CloseHandle(handle);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
 }
 
 /// 介面用的更新狀態
@@ -284,7 +353,7 @@ impl Updater {
                 *this.state.lock().unwrap() = State::Downloading { done, total };
                 this.ctx.request_repaint_after(Duration::from_millis(100));
             })
-            .and_then(|path| install(&path));
+            .and_then(install);
             this.set(match result {
                 Ok(()) => State::Installed(release.version),
                 Err(e) => State::Failed(format!("{e:#}")),
@@ -304,8 +373,7 @@ pub fn run_cli() -> Result<()> {
         return Ok(());
     };
     println!("發現新版 v{}，下載 {}（{:.1} MB）…", release.version, release.asset_name, release.size as f64 / 1048576.0);
-    let path = download(&release, &|_, _| {})?;
-    install(&path)?;
+    install(download(&release, &|_, _| {})?)?;
     println!("已更新到 v{}，下次啟動就是新版", release.version);
     Ok(())
 }
@@ -369,6 +437,22 @@ mod tests {
         assert!(pick_release(&json("v0.2.0", "hosee-0.2.0-linux.tar.gz", Some(&sha)), "0.1.0", "-windows-x64.exe").is_err());
         assert!(pick_release(&json("v0.2.0", "hosee-0.2.0-windows-x64.exe", None), "0.1.0", "-windows-x64.exe").is_err());
         assert!(pick_release(&json("v0.2.0", "hosee-0.2.0-windows-x64.exe", Some("sha256:abc")), "0.1.0", "-windows-x64.exe").is_err());
+    }
+
+    #[test]
+    fn download_timeout_scales_with_size() {
+        assert_eq!(download_secs(1024), 300);
+        assert_eq!(download_secs(15 * 1024 * 1024), 960);
+    }
+
+    #[test]
+    fn temp_files_are_unique_and_new() {
+        let (a, fa) = create_temp("0.0.0-test").unwrap();
+        let (b, fb) = create_temp("0.0.0-test").unwrap();
+        assert_ne!(a, b);
+        drop(Downloaded { path: a.clone(), file: Some(fa) });
+        drop(Downloaded { path: b.clone(), file: Some(fb) });
+        assert!(!a.exists() && !b.exists());
     }
 
     #[test]
