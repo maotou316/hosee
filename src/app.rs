@@ -3799,6 +3799,61 @@ mod gui_tests {
     }
 
     #[test]
+    fn 更新視窗() {
+        use crate::update::{Release, State};
+        let dir = sample_dir("update");
+        let mut h = harness(&dir, "update");
+        h.step();
+        let release = Release {
+            version: "9.9.9".into(),
+            notes: "測試用的版本說明".into(),
+            page_url: String::new(),
+            asset_name: "hosee-9.9.9-windows-x64.exe".into(),
+            download_url: String::new(),
+            size: 1024,
+            sha256: String::new(),
+        };
+
+        // 啟動時自動檢查到新版：跳出視窗
+        h.state_mut().update_silent = true;
+        h.state().updater.set_for_test(State::Available(release.clone()));
+        h.run_steps(3);
+        assert!(h.state().update_window);
+        h.get_by_label("發現新版 v9.9.9");
+        h.get_by_label("測試用的版本說明");
+        shot(&mut h, "20_發現新版");
+
+        // 略過這個版本：記下來、關掉視窗
+        h.get_by_label("略過這個版本").click();
+        h.run_steps(3);
+        assert!(!h.state().update_window);
+        assert_eq!(h.state().catalog.get_config("update_skip").as_deref(), Some("9.9.9"));
+        assert_eq!(h.state().updater.state(), State::Idle);
+
+        // 再次自動檢查到同一版：不再跳出來
+        h.state_mut().update_silent = true;
+        h.state().updater.set_for_test(State::Available(release));
+        h.run_steps(3);
+        assert!(!h.state().update_window);
+        assert!(!h.state().update_silent);
+
+        // 自動檢查失敗或已是最新：安靜結束
+        h.state_mut().update_silent = true;
+        h.state().updater.set_for_test(State::Failed("連不上".into()));
+        h.run_steps(3);
+        assert!(!h.state().update_window);
+
+        // 手動檢查已是最新：要告訴使用者
+        h.state_mut().update_window = true;
+        h.state().updater.set_for_test(State::UpToDate);
+        h.run_steps(3);
+        h.get_by_label(&format!("目前的 v{} 已是最新版本。", crate::update::CURRENT_VERSION));
+        h.get_by_label("關閉").click();
+        h.run_steps(3);
+        assert!(!h.state().update_window);
+    }
+
+    #[test]
     fn 介面操作整套流程() {
         let dir = sample_dir("flow");
         let mut h = harness(&dir, "flow");

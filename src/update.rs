@@ -242,6 +242,11 @@ impl Updater {
         self.ctx.request_repaint();
     }
 
+    #[cfg(test)]
+    pub fn set_for_test(&self, state: State) {
+        self.set(state);
+    }
+
     pub fn busy(&self) -> bool {
         matches!(self.state(), State::Checking | State::Downloading { .. })
     }
