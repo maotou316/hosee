@@ -12,7 +12,8 @@
 - **預讀快取**：檢視模式會先解好前後幾張，翻頁不等待。
 - **管理功能**：排序（含拍攝日期、依日期分組）、評等（0～5 星）與篩選、框選多選、刪除到資源回收筒或永久刪除、裁切另存。
 - **檔案操作**：複製／移動到資料夾（可拖曳）、改名與批次改名、剪貼簿複製貼上，都能用 Ctrl+Z 復原（含從資源回收筒還原）。
-- **自動更新**：資料夾裡的檔案被其他程式改動時自動重新整理。
+- **自動重新整理**：資料夾裡的檔案被其他程式改動時自動重新整理。
+- **線上更新（OTA）**：啟動時背景檢查 GitHub Releases 有沒有新版，下載後驗證 SHA-256、替換執行檔並重新啟動；檔案選單可手動「檢查更新…」或關掉自動檢查。
 - **尋找重複照片**：縮放過、重新存檔過的也認得出來。
 - **EXIF**：屬性面板與檢視模式的資訊面板都會顯示。
 - **命令列工具**：不開視窗也能預建縮圖快取、查 EXIF、看資料庫統計。
@@ -61,6 +62,8 @@ hosee D:\漫畫\第1集.cbz         # 直接瀏覽壓縮檔
 hosee --scan D:\photos -r      # 不開視窗，預先建立縮圖快取（-r 含子資料夾）
 hosee --info a.jpg             # 顯示尺寸與 EXIF
 hosee --stats                  # 顯示目錄資料庫統計
+hosee --update                 # 檢查並下載安裝新版
+hosee --version                # 顯示版本
 hosee --help                   # 顯示用法
 ```
 
@@ -151,5 +154,6 @@ hosee --help                   # 顯示用法
 | `src/catalog.rs` | SQLite 目錄資料庫：資料夾、資產、縮圖、評等、拍攝時間、相似度雜湊、設定 |
 | `src/meta.rs` | EXIF 讀取 |
 | `src/scan.rs` | 命令列編目與統計 |
+| `src/update.rs` | OTA 線上更新：查 GitHub Releases、下載驗證、替換執行檔 |
 
 主要相依套件：[eframe/egui](https://github.com/emilk/egui)（介面）、[image](https://github.com/image-rs/image)（解碼）、[jpeg-decoder](https://github.com/image-rs/jpeg-decoder)（JPEG 縮小解碼）、[rusqlite](https://github.com/rusqlite/rusqlite)（目錄資料庫）、[kamadak-exif](https://github.com/kamadak/exif-rs)（EXIF）、[trash](https://github.com/Byron/trash-rs)（資源回收筒）。

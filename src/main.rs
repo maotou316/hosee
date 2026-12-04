@@ -12,6 +12,7 @@ mod decode;
 mod loader;
 mod meta;
 mod scan;
+mod update;
 #[cfg(windows)]
 mod wic;
 
@@ -37,6 +38,8 @@ hosee — 看圖軟體
   hosee --scan <資料夾> [-r]  不開視窗，預先建立縮圖快取（-r 含子資料夾）
   hosee --info <影像檔>     顯示尺寸與 EXIF
   hosee --stats             顯示目錄資料庫統計
+  hosee --update            檢查並下載安裝新版
+  hosee --version           顯示版本
 ";
 
 /// GUI 子系統的程式預設沒有主控台，命令列模式要接回父行程的主控台才看得到輸出。
@@ -108,6 +111,11 @@ fn main() -> Result<()> {
                 let catalog = Catalog::open(&Catalog::default_path())?;
                 return scan::print_stats(&catalog);
             }
+            "--update" => return update::run_cli(),
+            "-V" | "--version" => {
+                println!("{APP_TITLE}");
+                return Ok(());
+            }
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return Ok(());
@@ -116,6 +124,7 @@ fn main() -> Result<()> {
         }
     }
 
+    update::wait_for_previous();
     let start = args.first().map(|a| absolute(a));
     let catalog = Arc::new(Catalog::open(&Catalog::default_path())?);
 
