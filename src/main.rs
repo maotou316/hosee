@@ -24,7 +24,7 @@ use eframe::egui;
 use catalog::Catalog;
 
 /// 視窗標題用的程式名稱，版本取自 Cargo.toml
-pub const APP_TITLE: &str = concat!("hosee v", env!("CARGO_PKG_VERSION"));
+pub const APP_TITLE: &str = concat!("hoSee v", env!("CARGO_PKG_VERSION"));
 
 const USAGE: &str = "\
 hosee — 看圖軟體
