@@ -40,7 +40,9 @@ cd hosee
 cargo build --release
 ```
 
-產出的執行檔在 `target\release\hosee.exe`。release 版不會跳出主控台視窗；用命令列選項時會接回原本的主控台輸出。
+產出的執行檔在 `target\release\hosee.exe`。
+
+程式圖示在 `assets/`：`hosee.ico` 由 build.rs 嵌進 exe（需要 Windows SDK 的 rc.exe，裝 Visual Studio 的 C++ 工具時會一起裝），`icon.png` 是視窗圖示；要改圖示就改 `assets/make_icon.py` 後執行 `python assets/make_icon.py`。release 版不會跳出主控台視窗；用命令列選項時會接回原本的主控台輸出。
 
 > dev 版的相依套件也開了 O3，因為影像解碼沒最佳化時慢到無法使用。
 
