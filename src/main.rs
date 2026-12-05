@@ -15,6 +15,8 @@ mod meta;
 mod scan;
 mod update;
 #[cfg(windows)]
+mod video;
+#[cfg(windows)]
 mod wic;
 
 use std::path::PathBuf;

@@ -1457,6 +1457,10 @@ impl App {
             return;
         }
         let Some(file) = self.files.get(self.view_idx).cloned() else { return };
+        if decode::is_video(&file.path) {
+            self.status = "影片的旋轉只套用在畫面上，不能存回檔案".to_owned();
+            return;
+        }
         if self.rotation == 0 {
             self.status = "還沒有旋轉，先按 R 或 L 轉到想要的方向".to_owned();
             return;
@@ -1917,7 +1921,10 @@ impl App {
             }
             Mode::View => {
                 let Some(file) = self.files.get(self.view_idx).cloned() else { return };
-                decode::decode(&file.path).and_then(|img| {
+                if decode::is_video(&file.path) {
+                    // 影片複製檔案本身，貼到檔案總管或聊天軟體才有用
+                    crate::clipboard::set_files(std::slice::from_ref(&file.path)).map(|_| "已複製影片檔".to_owned())
+                } else { decode::decode(&file.path).and_then(|img| {
                     let img = match self.rotation % 4 {
                         1 => img.rotate90(),
                         2 => img.rotate180(),
@@ -1925,7 +1932,7 @@ impl App {
                         _ => img,
                     };
                     crate::clipboard::set_image(&img).map(|_| format!("已複製影像（{} × {}）", img.width(), img.height()))
-                })
+                }) }
             }
         };
         self.status = match result {
@@ -1993,7 +2000,8 @@ impl App {
     }
 
     fn open_dupes(&mut self) {
-        let paths: Vec<PathBuf> = self.all_files.iter().map(|f| f.path.clone()).collect();
+        // 影片不比對：縮圖只是其中一格，比出來沒有意義
+        let paths: Vec<PathBuf> = self.all_files.iter().filter(|f| !decode::is_video(&f.path)).map(|f| f.path.clone()).collect();
         if paths.len() < 2 {
             self.status = "這個資料夾的影像不到兩張".to_owned();
             return;

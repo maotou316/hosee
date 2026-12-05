@@ -156,6 +156,13 @@ fn build_thumbs(catalog: &Catalog, path: &Path, size: u64, mtime: i64) -> Result
     }
     // 反正都讀過這個檔案了，順便記下拍攝時間，依拍攝日期排序時就不用再讀
     record_taken(catalog, path, size, mtime);
+    // 影片順便記下長度，縮圖格要顯示
+    #[cfg(windows)]
+    if decode::is_video(path) {
+        if let Some(ms) = crate::video::duration_ms(path) {
+            let _ = catalog.put_duration(path, size, mtime, ms);
+        }
+    }
     Ok((small, large, orig))
 }
 

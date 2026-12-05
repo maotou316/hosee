@@ -223,8 +223,31 @@ impl Decoder for WicDecoder {
     }
 }
 
+/// 影片：取一格當縮圖、檢視時的底圖（播放在 `video::Player`）。壓縮檔裡的影片不支援。
 #[cfg(windows)]
-static DECODERS: &[&dyn Decoder] = &[&StdDecoder, &JxlDecoder, &RawDecoder, &WicDecoder];
+pub struct VideoDecoder;
+
+#[cfg(windows)]
+impl Decoder for VideoDecoder {
+    fn name(&self) -> &'static str {
+        "video"
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        crate::video::EXTENSIONS
+    }
+
+    fn decode(&self, path: &Path) -> Result<DynamicImage> {
+        crate::video::frame(path, None).map(|(img, _)| img)
+    }
+
+    fn decode_for_thumb(&self, path: &Path, max_side: u32) -> Result<(DynamicImage, (u32, u32))> {
+        crate::video::frame(path, Some(max_side))
+    }
+}
+
+#[cfg(windows)]
+static DECODERS: &[&dyn Decoder] = &[&StdDecoder, &JxlDecoder, &RawDecoder, &WicDecoder, &VideoDecoder];
 #[cfg(not(windows))]
 static DECODERS: &[&dyn Decoder] = &[&StdDecoder, &JxlDecoder, &RawDecoder];
 
@@ -239,6 +262,11 @@ pub fn decoder_for(path: &Path) -> Option<&'static dyn Decoder> {
 
 pub fn is_supported(path: &Path) -> bool {
     decoder_for(path).is_some()
+}
+
+/// 是不是影片（檢視時要播放，不能旋轉存檔、裁切）。
+pub fn is_video(path: &Path) -> bool {
+    decoder_for(path).is_some_and(|d| d.name() == "video")
 }
 
 pub fn decode(path: &Path) -> Result<DynamicImage> {
