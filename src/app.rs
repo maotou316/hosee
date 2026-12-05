@@ -2547,7 +2547,7 @@ impl App {
             }
         });
         ui.add_space(6.0);
-        ui.weak("清除縮圖快取不會影響評等；之後進資料夾會重新建縮圖。");
+        ui.weak("清除縮圖快取不會影響評等；之後進資料夾會重新建縮圖。資料庫檔案不會馬上變小，空出來的空間留給之後的縮圖使用。");
         // 快取很大時要好幾秒，放到背景做，介面不卡住（結果由 poll_clearing 收）
         let busy = self.thumb_clearing.is_some();
         ui.horizontal(|ui| {
