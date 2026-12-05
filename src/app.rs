@@ -424,7 +424,7 @@ pub struct App {
     empty_dirs: HashSet<PathBuf>,
     all_files: Vec<FileEntry>,
     files: Vec<FileEntry>,
-    /// 不是影像的檔案（影片、文件等）：數量與總大小。不顯示在縮圖格，但要讓人知道資料夾不是空的
+    /// 不是影像也不是影片的檔案（文件、音樂等）：數量與總大小。不顯示在縮圖格，但要讓人知道資料夾不是空的
     other_files: (usize, u64),
     /// 隱藏的子資料夾數：不顯示，但資料夾不能因此被說成是空的
     hidden_dirs: usize,
@@ -504,6 +504,15 @@ pub struct App {
     paste_key: bool,
     /// 復原堆疊最上面那筆剛才復原失敗過（記堆疊深度）；同一筆再失敗一次就略過它
     undo_failed_at: Option<usize>,
+
+    /// 檢視模式正在播放的影片（離開檢視或換到別的檔案就丟掉，播放隨之停止）
+    player: Option<(PathBuf, crate::video::Player)>,
+    /// 影片目前這一格的貼圖
+    video_tex: Option<TextureHandle>,
+    video_volume: f32,
+    video_muted: bool,
+    /// 縮圖格顯示的影片長度（毫秒）；None 是查過但資料庫還沒有
+    durations: HashMap<PathBuf, Option<u64>>,
 }
 
 /// 設定視窗的「檔案關聯」分頁
@@ -629,9 +638,29 @@ fn remove_paths(paths: &[PathBuf], how: Removal) -> Result<(), String> {
 struct Listing {
     subdirs: Vec<PathBuf>,
     files: Vec<FileEntry>,
-    /// 其他檔案（影片、文件…）的個數與總大小
+    /// 其他檔案（文件、音樂…）的個數與總大小
     other_files: (usize, u64),
     hidden_dirs: usize,
+}
+
+/// 影片時間：未滿一小時是 m:ss，否則 h:mm:ss。
+pub fn format_duration(seconds: f64) -> String {
+    let total = if seconds.is_finite() { seconds.max(0.0) as u64 } else { 0 };
+    let (h, m, s) = (total / 3600, total / 60 % 60, total % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+/// 縮圖格右下角的影片標記：▶ 加長度（還不知道長度就只畫 ▶）。
+fn paint_video_badge(painter: &egui::Painter, image_area: Rect, ms: Option<u64>) {
+    let text = match ms {
+        Some(ms) => format!("▶ {}", format_duration(ms as f64 / 1000.0)),
+        None => "▶".to_owned(),
+    };
+    let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), Color32::WHITE);
+    let pad = vec2(4.0, 1.0);
+    let rect = Rect::from_min_size(image_area.right_bottom() - galley.size() - pad * 2.0 - vec2(3.0, 3.0), galley.size() + pad * 2.0);
+    painter.rect_filled(rect, 3.0, Color32::from_black_alpha(170));
+    painter.galley(rect.min + pad, galley, Color32::WHITE);
 }
 
 /// 進資源回收筒的可以復原，狀態列順便提示。
@@ -998,10 +1027,17 @@ impl App {
             watch_dirty: None,
             paste_key: false,
             undo_failed_at: None,
+            player: None,
+            video_tex: None,
+            video_volume: 1.0,
+            video_muted: false,
+            durations: HashMap::new(),
         };
         app.sort = SortKey::ALL.into_iter().find(|k| app.catalog.get_config("sort").as_deref() == Some(k.config())).unwrap_or(SortKey::Name);
         app.sort_desc = app.catalog.get_config("sort_desc").as_deref() == Some("1");
         app.group_by_date = app.catalog.get_config("group_by_date").as_deref() == Some("1");
+        app.video_volume = app.catalog.get_config("video_volume").and_then(|v| v.parse().ok()).unwrap_or(1.0f32).clamp(0.0, 1.0);
+        app.video_muted = app.catalog.get_config("video_muted").as_deref() == Some("1");
         app.recent_dests = app
             .catalog
             .get_config("recent_dests")
@@ -1117,6 +1153,7 @@ impl App {
         self.grid_offset = 0.0;
         self.scroll_to_sel = true;
         self.thumbs.clear();
+        self.durations.clear();
         self.loader.next_generation();
         // 畫面上的縮圖優先，其餘整個資料夾在背景慢慢建好
         // 不管評等篩選，全部都建，之後取消篩選才不必現解
@@ -1201,6 +1238,7 @@ impl App {
             .collect();
         // 內容變了或沒了的縮圖丟掉；還在排隊的佔位也丟掉，等一下會重新排入
         self.thumbs.retain(|path, slot| !changed.contains(path) && slot.tex.is_some());
+        self.durations.retain(|path, _| !changed.contains(path));
         self.fulls.retain(|path, _| !changed.contains(path));
         self.info_cache = None;
         self.loader.next_generation();
@@ -1428,7 +1466,141 @@ impl App {
         }
     }
 
+    // ── 影片 ──
+
+    /// 檢視中的是不是影片。
+    fn viewing_video(&self) -> bool {
+        self.mode == Mode::View && self.files.get(self.view_idx).is_some_and(|f| decode::is_video(&f.path))
+    }
+
+    /// 檢視中的檔案是影片就確保有播放器在播它（換到別支影片就換掉），不是影片就停掉。
+    fn sync_player(&mut self, ctx: &egui::Context, path: &Path) {
+        if !decode::is_video(path) {
+            self.stop_video();
+            return;
+        }
+        if self.player.as_ref().is_some_and(|(p, _)| p == path) {
+            return;
+        }
+        self.stop_video();
+        // 4K 影片每格都整張複製太吃 CPU，在解碼端縮到 2560 以內
+        let max_side = (ctx.input(|i| i.max_texture_side) as u32).min(2560);
+        let player = crate::video::Player::open(path, ctx.clone(), max_side, self.video_volume as f64, self.video_muted);
+        self.player = Some((path.to_path_buf(), player));
+    }
+
+    fn stop_video(&mut self) {
+        self.player = None;
+        self.video_tex = None;
+    }
+
+    fn video_player(&self) -> Option<&crate::video::Player> {
+        self.player.as_ref().map(|(_, p)| p)
+    }
+
+    /// 播放器解出新的一格就換掉貼圖內容。
+    fn upload_video_frame(&mut self, ctx: &egui::Context) {
+        let Some(frame) = self.video_player().and_then(|p| p.take_frame()) else { return };
+        let image = egui::ColorImage::from_rgba_unmultiplied([frame.width() as usize, frame.height() as usize], frame.as_raw());
+        match &mut self.video_tex {
+            Some(tex) => tex.set(image, TextureOptions::LINEAR),
+            None => self.video_tex = Some(ctx.load_texture("video", image, TextureOptions::LINEAR)),
+        }
+    }
+
+    fn toggle_video(&self) {
+        if let Some(player) = self.video_player() {
+            player.toggle();
+        }
+    }
+
+    fn seek_video_by(&self, seconds: f64) {
+        if let Some(player) = self.video_player() {
+            player.seek(player.status().position + seconds);
+        }
+    }
+
+    fn set_video_volume(&mut self, volume: f32) {
+        self.video_volume = volume.clamp(0.0, 1.0);
+        self.catalog.set_config("video_volume", &format!("{:.2}", self.video_volume));
+        // 調音量就是想聽到聲音，順便取消靜音
+        if self.video_muted && self.video_volume > 0.0 {
+            self.set_video_muted(false);
+        }
+        if let Some(player) = self.video_player() {
+            player.set_volume(self.video_volume as f64);
+        }
+    }
+
+    fn set_video_muted(&mut self, muted: bool) {
+        self.video_muted = muted;
+        self.catalog.set_config("video_muted", if muted { "1" } else { "0" });
+        if let Some(player) = self.video_player() {
+            player.set_muted(muted);
+        }
+    }
+
+    /// 影片的控制列：播放／暫停、時間、進度條、音量。全螢幕時滑鼠移到下緣（或暫停中）才顯示。
+    fn ui_video_controls(&mut self, ctx: &egui::Context) {
+        let Some(status) = self.video_player().map(|p| p.status()) else { return };
+        let playing = !status.paused && !status.ended;
+        if self.fullscreen {
+            let near_bottom = ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| p.y > i.screen_rect().bottom() - 90.0));
+            if playing && !near_bottom {
+                return;
+            }
+        }
+        let (mut toggle, mut seek, mut volume, mut mute) = (false, None, None, None);
+        let (current_volume, muted) = (self.video_volume, self.video_muted);
+        let duration = if status.duration.is_finite() { status.duration.max(0.0) } else { 0.0 };
+        egui::TopBottomPanel::bottom("video_controls").show(ctx, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let (icon, tip) = if playing { ("⏸", "暫停（空白鍵）") } else { ("▶", "播放（空白鍵）") };
+                toggle = ui
+                    .add_enabled(status.ready && status.error.is_none(), egui::Button::new(RichText::new(icon).size(18.0)))
+                    .on_hover_text(tip)
+                    .clicked();
+                ui.monospace(format!("{} / {}", format_duration(status.position.min(duration.max(status.position))), format_duration(duration)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (icon, tip) = if muted { ("🔇", "取消靜音（M）") } else { ("🔊", "靜音（M）") };
+                    if ui.button(RichText::new(icon).size(16.0)).on_hover_text(tip).clicked() {
+                        mute = Some(!muted);
+                    }
+                    let mut v = current_volume;
+                    ui.spacing_mut().slider_width = 90.0;
+                    if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false)).on_hover_text("音量（↑／↓）").changed() {
+                        volume = Some(v);
+                    }
+                    ui.separator();
+                    let mut pos = status.position.min(duration);
+                    ui.spacing_mut().slider_width = (ui.available_width() - 12.0).max(60.0);
+                    let response = ui
+                        .add_enabled(duration > 0.0, egui::Slider::new(&mut pos, 0.0..=duration.max(0.001)).show_value(false))
+                        .on_hover_text("拖曳跳到指定位置（Shift+←／→ 倒退／快轉 5 秒）");
+                    if response.changed() {
+                        seek = Some(pos);
+                    }
+                });
+            });
+            ui.add_space(2.0);
+        });
+        if toggle {
+            self.toggle_video();
+        }
+        if let (Some(pos), Some(player)) = (seek, self.video_player()) {
+            player.seek(pos);
+        }
+        if let Some(v) = volume {
+            self.set_video_volume(v);
+        }
+        if let Some(m) = mute {
+            self.set_video_muted(m);
+        }
+    }
+
     fn leave_view(&mut self, ctx: &egui::Context) {
+        self.stop_video();
         self.mode = Mode::Manage;
         self.scroll_to_sel = true;
         self.wanted.clear();
@@ -2185,10 +2357,34 @@ impl App {
                 self.set_zoom(1.0);
             }
         }
-        if pressed(Key::ArrowRight) || pressed(Key::PageDown) || pressed(Key::Space) {
+        // 影片：空白鍵播放／暫停，Shift+←／→ 倒退／快轉，↑／↓ 音量，M 靜音；←／→ 照樣換上一個／下一個檔案
+        let video = self.viewing_video();
+        let shift = ctx.input(|i| i.modifiers.shift);
+        if video {
+            if pressed(Key::Space) {
+                self.toggle_video();
+            }
+            if shift && pressed(Key::ArrowRight) {
+                self.seek_video_by(5.0);
+            }
+            if shift && pressed(Key::ArrowLeft) {
+                self.seek_video_by(-5.0);
+            }
+            if pressed(Key::ArrowUp) {
+                self.set_video_volume(self.video_volume + 0.1);
+            }
+            if pressed(Key::ArrowDown) {
+                self.set_video_volume(self.video_volume - 0.1);
+            }
+            if pressed(Key::M) && !ctrl {
+                self.set_video_muted(!self.video_muted);
+            }
+        }
+        let seeking = video && shift;
+        if !seeking && (pressed(Key::ArrowRight) || pressed(Key::PageDown) || (pressed(Key::Space) && !video)) {
             self.step(ctx, 1);
         }
-        if pressed(Key::ArrowLeft) || pressed(Key::PageUp) || pressed(Key::Backspace) {
+        if !seeking && (pressed(Key::ArrowLeft) || pressed(Key::PageUp) || pressed(Key::Backspace)) {
             self.step(ctx, -1);
         }
         if pressed(Key::Home) {
@@ -2606,6 +2802,7 @@ impl App {
     /// 縮圖快取被清掉後重建畫面上的縮圖：選取與捲動位置不動，背景編目從頭排
     fn reload_thumbs(&mut self) {
         self.thumbs.clear();
+        self.durations.clear();
         self.loader.next_generation();
         self.loader.set_background(sort_filter(&self.all_files, self.sort, self.sort_desc, 0).into_iter().map(|f| f.path).collect());
     }
@@ -3044,6 +3241,20 @@ impl App {
                                 pending.insert(file.path.clone());
                             }
                         }
+                        if decode::is_video(&file.path) {
+                            // 長度在建縮圖時才記進資料庫，所以縮圖到了才查，查過就記著
+                            let loaded = self.thumbs.get(&file.path).is_some_and(|s| s.tex.is_some());
+                            let ms = match self.durations.get(&file.path) {
+                                Some(ms) => *ms,
+                                None if loaded => {
+                                    let ms = self.catalog.get_duration(&file.path, file.size, file.mtime);
+                                    self.durations.insert(file.path.clone(), ms);
+                                    ms
+                                }
+                                None => None,
+                            };
+                            paint_video_badge(&painter, image_area, ms);
+                        }
                         (file.name.clone(), file.rating)
                     };
 
@@ -3169,7 +3380,12 @@ impl App {
         });
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(format!("{} 個資料夾、{} 個影像", self.subdirs.len(), self.files.len()));
+                let videos = self.files.iter().filter(|f| decode::is_video(&f.path)).count();
+                let mut counts = format!("{} 個資料夾、{} 個影像", self.subdirs.len(), self.files.len() - videos);
+                if videos > 0 {
+                    counts += &format!("、{videos} 個影片");
+                }
+                ui.label(counts);
                 if self.other_files.0 > 0 {
                     ui.label(format!("、{} 個其他檔案（{}）", self.other_files.0, format_size(self.other_files.1)));
                 }
@@ -3224,6 +3440,9 @@ impl App {
             self.leave_view(ctx);
             return;
         };
+        self.sync_player(ctx, &file.path);
+        self.upload_video_frame(ctx);
+        let video = decode::is_video(&file.path);
 
         if !self.fullscreen {
             let (mut back, mut apply, mut save) = (false, false, false);
@@ -3241,9 +3460,9 @@ impl App {
                         self.rotate(1);
                     }
                     save = ui
-                        .add_enabled(self.rotation != 0 && !self.in_archive(), egui::Button::new(icon("💾")))
+                        .add_enabled(self.rotation != 0 && !self.in_archive() && !video, egui::Button::new(icon("💾")))
                         .on_hover_text("把旋轉存回檔案（Ctrl+S）：JPEG 只改 EXIF 方向，畫質不變")
-                        .on_disabled_hover_text("先用 R／L 旋轉，再按這裡存回檔案")
+                        .on_disabled_hover_text(if video { "影片的旋轉只套用在畫面上，不能存回檔案" } else { "先用 R／L 旋轉，再按這裡存回檔案" })
                         .clicked();
                     ui.separator();
                     let pixels = self.crop.sel.zip(self.view_size()).map(|(s, size)| crop_pixels(s, size));
@@ -3307,19 +3526,30 @@ impl App {
                         if !self.status.is_empty() {
                             return;
                         }
+                        if video {
+                            ui.weak("空白鍵／點畫面 播放暫停　Shift+←／→ 倒退快轉 5 秒　↑／↓ 音量　M 靜音　←／→ 上一個／下一個　F 全螢幕");
+                            return;
+                        }
                         ui.weak("拖曳 框選　Ctrl+R 裁切　R／L 旋轉　Ctrl+S 存回　右鍵拖曳 平移　滾輪 換圖　Ctrl+滾輪 縮放　0 適合視窗　1 原寸　F 全螢幕");
                     });
                 });
             });
         }
 
+        if video {
+            self.ui_video_controls(ctx);
+        }
+        let video_status = self.video_player().map(|p| p.status());
+
         egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_gray(16))).show(ctx, |ui| {
             let area = ui.available_rect_before_wrap();
             let response = ui.allocate_rect(area, Sense::click_and_drag());
             let painter = ui.painter_at(area);
 
+            // 影片播出第一格之前，先用解好的那一格（或縮圖）墊著
+            let video_frame = self.video_tex.clone().zip(video_status.as_ref().filter(|s| s.has_video).map(|s| s.size));
             // 全圖還沒解完就先拿縮圖墊著，換圖才不會閃黑
-            let (tex, orig) = match self.fulls.get(&file.path) {
+            let (tex, orig) = if let Some((tex, size)) = video_frame { (Some(tex), size) } else { match self.fulls.get(&file.path) {
                 Some(FullSlot::Ready { frames, orig, started }) => {
                     // 動畫：到下一格的時間再重畫
                     let (tex, next) = FullSlot::current(frames, *started);
@@ -3339,7 +3569,7 @@ impl App {
                         (None, (0, 0))
                     }
                 },
-            };
+            } };
 
             if let Some(tex) = tex {
                 let mut size = if orig.0 > 0 { vec2(orig.0 as f32, orig.1 as f32) } else { tex.size_vec2() };
@@ -3357,8 +3587,8 @@ impl App {
                 if response.dragged_by(egui::PointerButton::Secondary) || response.dragged_by(egui::PointerButton::Middle) {
                     self.pan += response.drag_delta();
                 }
-                // 全圖解完才能框選：縮圖墊檔時還不知道確切像素
-                let can_select = matches!(self.fulls.get(&file.path), Some(FullSlot::Ready { .. }));
+                // 全圖解完才能框選：縮圖墊檔時還不知道確切像素；影片不能裁切
+                let can_select = !video && matches!(self.fulls.get(&file.path), Some(FullSlot::Ready { .. }));
                 // 圖比視窗小的那個方向不給拖，大的方向不讓它拖出邊界
                 let limit = ((shown - area.size()) / 2.0).max(Vec2::ZERO);
                 self.pan = self.pan.clamp(-limit, limit);
@@ -3414,6 +3644,22 @@ impl App {
                             painter.line_segment([corners[i], corners[(i + 1) % 4]], stroke);
                         }
                     }
+                }
+            }
+
+            if let Some(status) = &video_status {
+                if let Some(error) = &status.error {
+                    let galley = painter.layout(format!("無法播放：{error}"), FontId::proportional(16.0), Color32::LIGHT_RED, area.width() - 40.0);
+                    let rect = Rect::from_center_size(area.center(), galley.size() + vec2(24.0, 16.0));
+                    painter.rect_filled(rect, 6.0, Color32::from_black_alpha(200));
+                    painter.galley(rect.min + vec2(12.0, 8.0), galley, Color32::LIGHT_RED);
+                } else if status.ready && (status.paused || status.ended) {
+                    // 暫停中：畫面中央畫個播放鈕
+                    painter.circle_filled(area.center(), 34.0, Color32::from_black_alpha(140));
+                    painter.text(area.center() + vec2(3.0, 0.0), Align2::CENTER_CENTER, "▶", FontId::proportional(34.0), Color32::WHITE);
+                }
+                if response.clicked() {
+                    self.toggle_video();
                 }
             }
 
@@ -3852,6 +4098,10 @@ impl eframe::App for App {
             Mode::Manage => self.ui_manage(ctx),
             Mode::View => self.ui_view(ctx),
         }
+        // 不管從哪條路離開檢視模式，都不能讓影片在背景繼續出聲
+        if self.mode != Mode::View && self.player.is_some() {
+            self.stop_video();
+        }
         // 重複照片視窗要排在刪除確認框前面：確認框按 Esc 時，視窗還看得到確認框開著，不會跟著關掉
         self.ui_dupes(ctx);
         if confirming {
@@ -4212,6 +4462,92 @@ mod gui_tests {
         h.get_by_label("關閉").click();
         h.run_steps(3);
         assert!(!h.state().update_window);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn 播放影片() {
+        let dir = sample_dir("video");
+        crate::video::write_test_video(&dir.join("clip.mp4"), 320, 180, 2).unwrap();
+        let mut h = harness(&dir, "video");
+        wait(&mut h, "縮圖", thumbs_ready);
+        let clip = dir.join("clip.mp4");
+        assert!(h.state().files.iter().any(|f| f.path == clip), "影片要列在縮圖格");
+        assert!(h.state().thumbs.get(&clip).is_some_and(|s| s.tex.is_some()), "影片要有縮圖");
+        // 縮圖畫出來之後會查長度，顯示在右下角
+        wait(&mut h, "影片長度", |app| app.durations.get(&clip).is_some_and(|d| d.is_some()));
+        shot(&mut h, "30_影片縮圖");
+
+        // 開檢視：自動播放，畫面換成播放器解出的那一格
+        let idx = h.state().files.iter().position(|f| f.path == clip).unwrap();
+        let ctx = h.ctx.clone();
+        h.state_mut().show_image(&ctx, idx);
+        wait(&mut h, "開始播放", |app| {
+            app.video_tex.is_some() && app.video_player().is_some_and(|p| { let s = p.status(); s.has_video && !s.paused })
+        });
+        assert_eq!(h.state().video_player().unwrap().status().size, (320, 180));
+        h.get_by_label("⏸");
+        shot(&mut h, "31_影片播放中");
+
+        // 空白鍵暫停（不是換下一張）
+        h.press_key(Key::Space);
+        wait(&mut h, "暫停", |app| app.video_player().is_some_and(|p| p.status().paused));
+        assert_eq!(h.state().files[h.state().view_idx].path, clip);
+        h.get_by_label("▶");
+
+        // 跳到 1 秒處
+        h.state().video_player().unwrap().seek(1.0);
+        wait(&mut h, "跳到 1 秒", |app| app.video_player().is_some_and(|p| (p.status().position - 1.0).abs() < 0.2));
+        shot(&mut h, "32_影片暫停");
+
+        // 音量與靜音記在設定裡
+        h.press_key(Key::ArrowDown);
+        h.press_key(Key::M);
+        h.run_steps(2);
+        assert_eq!(h.state().catalog.get_config("video_volume").as_deref(), Some("0.90"));
+        assert_eq!(h.state().catalog.get_config("video_muted").as_deref(), Some("1"));
+
+        // 影片不能存回旋轉
+        h.press_key(Key::R);
+        h.press_key_modifiers(egui::Modifiers::CTRL, Key::S);
+        h.run_steps(2);
+        assert!(h.state().status.contains("不能存回"), "{}", h.state().status);
+
+        // ← 換到上一張：播放器跟著關掉
+        h.press_key(Key::ArrowLeft);
+        h.run_steps(2);
+        assert_ne!(h.state().files[h.state().view_idx].path, clip);
+        assert!(h.state().player.is_none() && h.state().video_tex.is_none());
+
+        // 回到影片再按 Esc 離開檢視：同樣要停止播放
+        h.press_key(Key::ArrowRight);
+        wait(&mut h, "重新播放", |app| app.player.is_some());
+        h.press_key(Key::Escape);
+        h.run_steps(2);
+        assert!(h.state().mode == Mode::Manage && h.state().player.is_none());
+    }
+
+    /// 手動檢查：`HOSEE_VIDEO_DIR=<影片資料夾> HOSEE_GUI_SHOTS=<截圖資料夾> cargo test --release 手動播放 -- --ignored`，
+    /// 逐一播放資料夾裡的影片，各存一張播放中的畫面（看方向、顏色、錯誤訊息）。
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn 手動播放() {
+        let dir = PathBuf::from(std::env::var_os("HOSEE_VIDEO_DIR").expect("要設定 HOSEE_VIDEO_DIR"));
+        let mut h = harness(&dir, "manual-video");
+        h.run_steps(3);
+        let videos: Vec<(usize, String)> =
+            h.state().files.iter().enumerate().filter(|(_, f)| decode::is_video(&f.path)).map(|(i, f)| (i, f.name.clone())).collect();
+        for (idx, name) in videos {
+            let ctx = h.ctx.clone();
+            h.state_mut().show_image(&ctx, idx);
+            wait(&mut h, &name, |app| {
+                app.video_player().is_some_and(|p| { let s = p.status(); s.error.is_some() || (app.video_tex.is_some() && s.position > 0.5) })
+            });
+            let status = h.state().video_player().unwrap().status();
+            println!("{name}: 尺寸 {:?} 長度 {:.1}s 錯誤 {:?}", status.size, status.duration, status.error);
+            shot(&mut h, &format!("manual_{name}"));
+        }
     }
 
     #[test]

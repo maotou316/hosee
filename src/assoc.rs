@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 pub const APP_NAME: &str = "hoSee";
 pub const PROGID_IMAGE: &str = "hoSee.Image";
 pub const PROGID_ARCHIVE: &str = "hoSee.Archive";
+pub const PROGID_VIDEO: &str = "hoSee.Video";
 const DEFAULT_EXE_NAME: &str = "hosee.exe";
 
 /// 設定頁上的一組副檔名；`default_on` 是第一次打開設定頁時預設勾選的
@@ -54,12 +55,20 @@ pub const GROUPS: &[Group] = &[
         exts: &["cbz", "zip"],
         default_on: false,
     },
+    // 影片多半已經有慣用的播放器，預設不勾
+    Group {
+        name: "影片",
+        exts: &["mp4", "m4v", "mov", "mkv", "avi", "wmv", "asf", "webm", "3gp", "3g2", "mts", "m2ts", "ts", "mpg", "mpeg"],
+        default_on: false,
+    },
 ];
 
 /// 副檔名對應的 ProgID：壓縮檔另用一個，檔案類型名稱與圖示才分得開
 pub fn progid_for(ext: &str) -> &'static str {
     if crate::archive::EXTENSIONS.contains(&ext) {
         PROGID_ARCHIVE
+    } else if GROUPS.iter().any(|g| g.name == "影片" && g.exts.contains(&ext)) {
+        PROGID_VIDEO
     } else {
         PROGID_IMAGE
     }
@@ -189,6 +198,7 @@ mod imp {
         pub fn registered_command(&self) -> Option<String> {
             open_read(&format!(r"{}\{PROGID_IMAGE}\shell\open\command", self.classes))
                 .or_else(|| open_read(&format!(r"{}\{PROGID_ARCHIVE}\shell\open\command", self.classes)))
+                .or_else(|| open_read(&format!(r"{}\{PROGID_VIDEO}\shell\open\command", self.classes)))
                 .and_then(|k| k.get_value::<String, _>("").ok())
         }
 
@@ -229,7 +239,7 @@ mod imp {
         fn register_app(&self, exe: &Path) -> Result<()> {
             let command = open_command(exe);
             let icon = format!("\"{}\",0", exe.display());
-            for (progid, name) in [(PROGID_IMAGE, "hoSee 影像"), (PROGID_ARCHIVE, "hoSee 漫畫壓縮檔")] {
+            for (progid, name) in [(PROGID_IMAGE, "hoSee 影像"), (PROGID_ARCHIVE, "hoSee 漫畫壓縮檔"), (PROGID_VIDEO, "hoSee 影片")] {
                 let base = format!(r"{}\{progid}", self.classes);
                 create(&base)?.set_value("", &name)?;
                 create(&format!(r"{base}\DefaultIcon"))?.set_value("", &icon)?;
@@ -269,7 +279,7 @@ mod imp {
 
         fn remove_app(&self) {
             self.remove_stale_application();
-            for progid in [PROGID_IMAGE, PROGID_ARCHIVE] {
+            for progid in [PROGID_IMAGE, PROGID_ARCHIVE, PROGID_VIDEO] {
                 delete_tree(&format!(r"{}\{progid}", self.classes));
             }
             delete_tree(&self.application());
@@ -389,6 +399,7 @@ mod tests {
         }
         assert_eq!(progid_for("cbz"), PROGID_ARCHIVE);
         assert_eq!(progid_for("jpg"), PROGID_IMAGE);
+        assert_eq!(progid_for("mp4"), PROGID_VIDEO);
     }
 
     #[test]

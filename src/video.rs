@@ -505,9 +505,81 @@ unsafe fn copy_bitmap(bitmap: &IWICBitmap, w: u32, h: u32) -> Result<RgbaImage> 
     bgra_to_rgba(std::slice::from_raw_parts(ptr, size as usize), w, h, stride as i32)
 }
 
+/// 測試用：用系統內建的 H.264 編碼器寫一支 `seconds` 秒、30fps 的 MP4。
+/// 每格上半部的顏色隨時間變（紅→藍），下半部固定綠色，看得出方向與畫面有沒有在動。
+#[cfg(test)]
+pub fn write_test_video(path: &Path, width: u32, height: u32, seconds: u32) -> Result<()> {
+    startup()?;
+    unsafe {
+        let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, None)?;
+        let set_common = |t: &IMFMediaType, subtype: &GUID| -> Result<()> {
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            t.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+            t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            t.SetUINT64(&MF_MT_FRAME_SIZE, (width as u64) << 32 | height as u64)?;
+            t.SetUINT64(&MF_MT_FRAME_RATE, 30u64 << 32 | 1)?;
+            t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, 1u64 << 32 | 1)?;
+            Ok(())
+        };
+        let output = MFCreateMediaType()?;
+        set_common(&output, &MFVideoFormat_H264)?;
+        output.SetUINT32(&MF_MT_AVG_BITRATE, 1_000_000)?;
+        let stream = writer.AddStream(&output)?;
+        let input = MFCreateMediaType()?;
+        set_common(&input, &MFVideoFormat_RGB32)?;
+        // 沒標 stride 的 RGB32 會被當成由下往上存
+        input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width * 4)?;
+        writer.SetInputMediaType(stream, &input, None)?;
+        writer.BeginWriting()?;
+        let frames = seconds * 30;
+        let len = width * height * 4;
+        for i in 0..frames {
+            let buffer = MFCreateMemoryBuffer(len)?;
+            let mut ptr = std::ptr::null_mut();
+            buffer.Lock(&mut ptr, None, None)?;
+            let data = std::slice::from_raw_parts_mut(ptr, len as usize);
+            let t = (i * 255 / frames.max(1)) as u8;
+            for (n, px) in data.chunks_exact_mut(4).enumerate() {
+                let top = (n as u32 / width) < height / 2;
+                px.copy_from_slice(&if top { [t, 0, 255 - t, 255] } else { [0, 200, 0, 255] });
+            }
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(len)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(i as i64 * 333_333)?;
+            sample.SetSampleDuration(333_333)?;
+            writer.WriteSample(stream, &sample)?;
+        }
+        writer.Finalize()?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 自己寫的影片能取縮圖() {
+        let dir = std::env::temp_dir().join(format!("hosee-video-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clip.mp4");
+        write_test_video(&path, 320, 180, 2).unwrap();
+        let (img, orig) = frame(&path, Some(256)).unwrap();
+        // 180 不是 16 的倍數，解碼器補出來的列要裁掉
+        assert_eq!(orig, (320, 180));
+        assert_eq!((img.width(), img.height()), (256, 144));
+        // 上半部是紅藍漸變（10% 處偏紅），下半部是綠色：方向沒顛倒
+        let rgba = img.to_rgba8();
+        let top = rgba.get_pixel(128, 20).0;
+        let bottom = rgba.get_pixel(128, 124).0;
+        assert!(top[0] > 150 && top[1] < 60, "上半部 {top:?}");
+        assert!(bottom[1] > 150 && bottom[0] < 60, "下半部 {bottom:?}");
+        let ms = duration_ms(&path).unwrap();
+        assert!((1900..=2100).contains(&ms), "長度 {ms}ms");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// 手動檢查：`HOSEE_VIDEO_DIR=<資料夾> cargo test --release video::tests::dump_frames -- --ignored`，
     /// 把資料夾裡每個影片取到的縮圖存成同名 .png，看方向、顏色對不對。
