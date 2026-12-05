@@ -111,8 +111,8 @@ unsafe fn display_area(types: &[&IMFMediaType], width: u32, height: u32) -> (u32
     (0, 0, width, height)
 }
 
-/// 惡意或損毀的檔案可能宣稱超大畫面，超過這個像素數就不解（16384 × 16384）。
-const MAX_PIXELS: u64 = 16384 * 16384;
+/// 惡意或損毀的檔案可能宣稱超大畫面，超過這個像素數就不解（8192 × 8192，8K 影片也夠）。
+const MAX_PIXELS: u64 = 8192 * 8192;
 
 /// 像素長寬比（寬:高）；沒標或不合理就當方形像素。
 fn pixel_aspect(t: &IMFMediaType) -> (u32, u32) {
@@ -208,23 +208,21 @@ pub fn frame(path: &Path, max_side: Option<u32>) -> Result<(DynamicImage, (u32, 
         if (w, h) != (width, height) {
             img = img.crop_imm(x, y, w, h);
         }
+        // 非方形像素要拉成顯示寬度；有上限就先算好最後大小，只縮放一次（不先放大再縮小）
         let aspect = native.as_ref().map(pixel_aspect).unwrap_or((1, 1));
-        if aspect != (1, 1) {
-            img = img.resize_exact(display_width(w, aspect), h, image::imageops::FilterType::Triangle);
+        let shown = (display_width(w, aspect), h);
+        let size = max_side.map_or(shown, |m| fit(shown, m));
+        if size != (w, h) {
+            img = img.resize_exact(size.0, size.1, image::imageops::FilterType::Triangle);
         }
-        img = match turns_from_rotation(rotation) {
+        let turns = turns_from_rotation(rotation);
+        img = match turns {
             1 => img.rotate90(),
             2 => img.rotate180(),
             3 => img.rotate270(),
             _ => img,
         };
-        let orig = (img.width(), img.height());
-        if let Some(max_side) = max_side {
-            let (w, h) = fit(orig, max_side);
-            if (w, h) != orig {
-                img = img.resize(w, h, image::imageops::FilterType::Triangle);
-            }
-        }
+        let orig = if turns % 2 == 1 { (shown.1, shown.0) } else { shown };
         Ok((img, orig))
     }
 }
@@ -476,9 +474,10 @@ unsafe fn drive(
     let mut target: Option<(IWICBitmap, u32, u32)> = None;
     let mut last_repaint = Instant::now();
     let mut playing_now = true;
+    let mut failed = false;
     loop {
-        // 播放中每 4ms 看一次有沒有新畫面；暫停或播完就放慢，指令來了還是會馬上醒
-        let wait = if playing_now || target.is_none() { 4 } else { 50 };
+        // 播放中每 4ms 看一次有沒有新畫面；暫停、播完或出錯就放慢，指令來了還是會馬上醒
+        let wait = if failed { 200 } else if playing_now || target.is_none() { 4 } else { 50 };
         match rx.recv_timeout(Duration::from_millis(wait)) {
             Ok(Cmd::Play) => {
                 if engine.IsEnded().as_bool() {
@@ -505,6 +504,7 @@ unsafe fn drive(
         }
 
         if let Ok(error) = engine.GetError() {
+            failed = true;
             let code = error.GetErrorCode();
             let mut guard = shared.lock().unwrap();
             if guard.status.error.is_none() {
@@ -519,14 +519,16 @@ unsafe fn drive(
             let (mut cx, mut cy) = (0u32, 0u32);
             if engine.GetNativeVideoSize(Some(&mut cx), Some(&mut cy)).is_ok() && cx > 0 && cy > 0 {
                 // 播放器自己已經轉正的話（回報的尺寸寬高對調了），就不要再轉一次
-                let turned = turns % 2 == 1 && already_turned((cx, cy), geometry.stored);
+                // 直拍又是非方形像素時，播放器回報的是拉寬後轉正的尺寸，兩種都要比
+                let shown = (display_width(geometry.stored.0, geometry.aspect), geometry.stored.1);
+                let turned = turns % 2 == 1 && (already_turned((cx, cy), geometry.stored) || already_turned((cx, cy), shown));
                 if turned {
                     turns = 0;
                 }
                 // 非方形像素：播放器通常已經回報顯示尺寸；還是存的寬度的話才自己拉寬（TransferVideoFrame 會照目標大小縮放）
                 if geometry.aspect != (1, 1) {
                     let raw = if turned { &mut cy } else { &mut cx };
-                    if raw.abs_diff(geometry.stored.0) <= 16 {
+                    if raw.abs_diff(geometry.stored.0) < raw.abs_diff(shown.0) {
                         *raw = display_width(*raw, geometry.aspect);
                     }
                 }
@@ -712,6 +714,13 @@ mod tests {
         assert_eq!(display_width(1440, (4, 3)), 1920);
         assert_eq!(display_width(720, (32, 27)), 853);
         assert_eq!(display_width(1920, (1, 1)), 1920);
+    }
+
+    #[test]
+    fn 沒標_stride_時_rgb32_是由下往上() {
+        startup().unwrap();
+        let stride = unsafe { MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.data1, 320) }.unwrap();
+        assert_eq!(stride, -1280);
     }
 
     #[test]
