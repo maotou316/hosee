@@ -29,11 +29,15 @@ mod imp {
         raw::empty().map_err(|e| anyhow::anyhow!("無法清空剪貼簿：{e}"))
     }
 
-    pub fn set_files(paths: &[PathBuf]) -> Result<()> {
+    /// `cut` 為 true 時是「剪下」：多放 Preferred DropEffect = DROPEFFECT_MOVE，檔案總管貼上時會搬走而不是複製。
+    pub fn set_files(paths: &[PathBuf], cut: bool) -> Result<()> {
         let list: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         let _clip = open()?;
         clear()?;
-        raw::set_file_list(&list).map_err(|e| anyhow::anyhow!("{e}"))
+        raw::set_file_list(&list).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let effect: u32 = if cut { 2 } else { 1 | 4 }; // MOVE；COPY | LINK
+        let format = raw::register_format("Preferred DropEffect").context("無法登記剪貼簿格式")?;
+        raw::set_without_clear(format.get(), &effect.to_le_bytes()).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
     /// 同時放 DIB（每個程式都看得懂）與 PNG（保留透明，Office、瀏覽器會優先用）。
@@ -95,7 +99,7 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::*;
-    pub fn set_files(_: &[PathBuf]) -> Result<()> {
+    pub fn set_files(_: &[PathBuf], _: bool) -> Result<()> {
         anyhow::bail!("這個平台不支援")
     }
     pub fn set_image(_: &DynamicImage) -> Result<()> {
@@ -152,7 +156,7 @@ mod tests {
     fn 手動_放檔案再讀回() {
         let p = std::env::temp_dir().join("hosee-clip-test.txt");
         std::fs::write(&p, b"x").unwrap();
-        println!("set_files: {:?}", super::set_files(std::slice::from_ref(&p)).err());
+        println!("set_files: {:?}", super::set_files(std::slice::from_ref(&p), false).err());
         match super::get() {
             Ok(super::Content::Files { paths, cut }) => println!("get: files {paths:?} cut {cut}"),
             Ok(super::Content::Image(_)) => println!("get: image"),
@@ -172,6 +176,18 @@ mod tests {
             Ok(super::Content::Empty) => println!("get: empty"),
             Err(e) => println!("get err: {e:#}"),
         }
+    }
+
+    /// 手動（會蓋掉剪貼簿）：剪下後讀回來要是 cut
+    #[test]
+    #[ignore]
+    fn 手動_剪下再讀回() {
+        let p = std::env::temp_dir().join("hosee-clip-cut.txt");
+        std::fs::write(&p, b"x").unwrap();
+        super::set_files(std::slice::from_ref(&p), true).unwrap();
+        assert!(matches!(super::get(), Ok(super::Content::Files { cut: true, .. })));
+        super::set_files(std::slice::from_ref(&p), false).unwrap();
+        assert!(matches!(super::get(), Ok(super::Content::Files { cut: false, .. })));
     }
 
     /// 手動：先在剪貼簿放剪下的檔案，再 `cargo test clipboard::tests::手動_讀 -- --ignored --nocapture`

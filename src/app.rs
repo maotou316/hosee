@@ -494,6 +494,10 @@ pub struct App {
     thumb_clearing: Option<Receiver<Result<(), String>>>,
     /// 從縮圖格拖出來、準備丟到資料夾的檔案
     drag_files: Option<Vec<PathBuf>>,
+    /// 拖出視窗的拖放結束後，下一格補送「左鍵放開」給 egui（放開的訊息被系統的拖放迴圈吃掉了）
+    release_pointer: Option<Pos2>,
+    /// 拖出去又放回自己視窗的檔案：winit 接著會補送「拖進來」，收到這些路徑時略過一次，不開啟
+    own_drop: Option<Vec<PathBuf>>,
     drop_target: Option<PathBuf>,
     /// 監看目前資料夾：外部新增、刪除、修改檔案時自動重新整理
     watcher: Option<notify::RecommendedWatcher>,
@@ -992,6 +996,8 @@ impl App {
             settings: None,
             thumb_clearing: None,
             drag_files: None,
+            release_pointer: None,
+            own_drop: None,
             drop_target: None,
             watcher: None,
             watch_rx: None,
@@ -1902,7 +1908,11 @@ impl App {
     // ── 剪貼簿 ──
 
     /// Ctrl+C：管理模式複製選取的檔案（可以貼到檔案總管）；檢視模式複製影像本身（照畫面上的方向）。
-    fn copy_to_clipboard(&mut self) {
+    /// Ctrl+X（`cut`）：只在管理模式，貼上時會搬走檔案。
+    fn copy_to_clipboard(&mut self, cut: bool) {
+        if cut && self.mode != Mode::Manage {
+            return;
+        }
         let result = match self.mode {
             Mode::Manage => {
                 let paths = self.picked_files();
@@ -1913,7 +1923,8 @@ impl App {
                     self.status = "壓縮檔內的檔案請用「複製到…」解出來".to_owned();
                     return;
                 }
-                crate::clipboard::set_files(&paths).map(|_| format!("已複製 {} 個檔案", paths.len()))
+                let verb = if cut { "剪下" } else { "複製" };
+                crate::clipboard::set_files(&paths, cut).map(|_| format!("已{verb} {} 個檔案，可以到檔案總管或其他資料夾貼上", paths.len()))
             }
             Mode::View => {
                 let Some(file) = self.files.get(self.view_idx).cloned() else { return };
@@ -1930,7 +1941,7 @@ impl App {
         };
         self.status = match result {
             Ok(msg) => msg,
-            Err(e) => format!("複製失敗：{e:#}"),
+            Err(e) => format!("{}失敗：{e:#}", if cut { "剪下" } else { "複製" }),
         };
     }
 
@@ -2104,7 +2115,10 @@ impl App {
         if ctrl && pressed(Key::Z) {
             self.undo_last(ctx);
         } else if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
-            self.copy_to_clipboard();
+            self.copy_to_clipboard(false);
+        } else if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.events.iter().any(|e| matches!(e, egui::Event::Cut))) {
+            // Ctrl+X（Shift+Delete、Ctrl+Shift+Delete 也會送 Event::Cut，有 Shift 的不當剪下）
+            self.copy_to_clipboard(true);
         } else if paste {
             self.paste_from_clipboard(ctx);
         } else if ctrl && pressed(Key::Comma) {
@@ -2373,8 +2387,12 @@ impl App {
             ui.close_menu();
         }
         ui.separator();
+        if item(ui, has_target && writable, "剪下", "Ctrl+X") {
+            self.copy_to_clipboard(true);
+            ui.close_menu();
+        }
         if item(ui, has_target, "複製", "Ctrl+C") {
-            self.copy_to_clipboard();
+            self.copy_to_clipboard(false);
             ui.close_menu();
         }
         if item(ui, writable, "貼上", "Ctrl+V") {
@@ -3780,12 +3798,34 @@ impl App {
             self.drag_files = None;
             return;
         }
+        // 拖出視窗：交給系統拖放，放到檔案總管、桌面或其他程式（壓縮檔內的檔案沒有實體路徑，不能拖出去）
+        if !cfg!(test) && !self.in_archive() && ctx.input(|i| i.pointer.primary_down()) && !crate::dragout::cursor_over_own_window() {
+            let files = self.drag_files.take().unwrap_or_default();
+            let result = crate::dragout::drag_files(&files);
+            // 放開的位置換成 egui 座標，補送放開事件時用
+            let ppp = ctx.pixels_per_point();
+            self.release_pointer = Some(crate::dragout::cursor_in_client().map_or(Pos2::ZERO, |(x, y)| pos2(x as f32 / ppp, y as f32 / ppp)));
+            self.own_drop = matches!(result, Ok(crate::dragout::Outcome::Own)).then(|| files.clone());
+            self.status = match result {
+                Ok(crate::dragout::Outcome::Copied) => format!("已把 {} 個檔案拖放複製出去", files.len()),
+                Ok(crate::dragout::Outcome::Moved) => format!("已把 {} 個檔案拖放移動出去", files.len()),
+                Ok(crate::dragout::Outcome::Linked) => format!("已為 {} 個檔案建立捷徑", files.len()),
+                Ok(crate::dragout::Outcome::Own) => "放回原視窗，已取消拖放".to_owned(),
+                // 也可能是對方在背景處理，檔案稍後才出現
+                Ok(crate::dragout::Outcome::None) => "拖放結束".to_owned(),
+                Err(e) => format!("無法拖出檔案：{e:#}"),
+            };
+            // 移走的檔案由資料夾監看更新；這裡再重新整理一次，免得監看漏掉
+            self.refresh_dir(ctx);
+            ctx.request_repaint();
+            return;
+        }
         let copy = ctx.input(|i| i.modifiers.ctrl) || self.in_archive();
         let mode = if copy { Transfer::Copy } else { Transfer::Move };
         if let Some(pointer) = ctx.input(|i| i.pointer.hover_pos()) {
             let text = match &self.drop_target {
                 Some(target) => format!("{} {} 個檔案到「{}」", mode.verb(), files.len(), fileops::file_name(target)),
-                None => format!("{} {} 個檔案：拖到資料夾上放開（按住 Ctrl 是複製，Esc 取消）", mode.verb(), files.len()),
+                None => format!("{} {} 個檔案：拖到資料夾上放開（按住 Ctrl 是複製，拖出視窗可放到檔案總管，Esc 取消）", mode.verb(), files.len()),
             };
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag_files")));
             let galley = painter.layout_no_wrap(text, FontId::proportional(14.0), Color32::WHITE);
@@ -3818,6 +3858,18 @@ impl Drop for App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(pos) = self.release_pointer.take() {
+            raw_input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: raw_input.modifiers,
+            });
+            raw_input.events.push(egui::Event::PointerGone);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_no += 1;
         self.paste_key = crate::clipboard::take_paste_key();
@@ -3827,7 +3879,12 @@ impl eframe::App for App {
         self.drop_target = None;
 
         // 把檔案或資料夾拖進視窗就開啟
-        if let Some(path) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
+        let own = dropped.as_ref().is_some_and(|p| self.own_drop.as_ref().is_some_and(|own| own.iter().any(|o| fileops::same_path(o, p))));
+        if dropped.is_some() {
+            self.own_drop = None;
+        }
+        if let Some(path) = dropped.filter(|_| !own) {
             if path.is_dir() || archive::is_archive(&path) {
                 if self.mode == Mode::View {
                     self.leave_view(ctx);
