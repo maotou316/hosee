@@ -4,6 +4,7 @@
 mod app;
 mod assoc;
 mod clipboard;
+mod dragout;
 mod dupes;
 mod archive;
 mod exifedit;
