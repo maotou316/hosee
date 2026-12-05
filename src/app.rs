@@ -194,6 +194,61 @@ enum RowKind {
     Cells { start: usize, len: usize },
 }
 
+/// 設定視窗的分頁
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    Assoc,
+    Cache,
+}
+
+/// 設定視窗：開著時才存在；檔案關聯的勾選先記在這裡，按「套用」才寫進登錄
+struct SettingsWindow {
+    tab: SettingsTab,
+    /// 每個可關聯副檔名的勾選
+    picked: BTreeSet<&'static str>,
+    /// 登錄裡的現況（開視窗、套用後重讀）
+    states: HashMap<&'static str, crate::assoc::ExtState>,
+    /// 已登記的開啟指令；和目前執行檔不同時提示重新套用
+    registered_command: Option<String>,
+    stats: Option<crate::catalog::Stats>,
+    /// 最近一次操作的結果：（是不是錯誤，訊息）
+    message: Option<(bool, String)>,
+}
+
+impl SettingsWindow {
+    fn new(catalog: &Catalog, tab: SettingsTab) -> Self {
+        let mut window = Self {
+            tab,
+            picked: BTreeSet::new(),
+            states: HashMap::new(),
+            registered_command: None,
+            stats: None,
+            message: None,
+        };
+        window.reload_assoc();
+        // 還沒登記過任何副檔名：先勾常用的，按套用就好
+        window.picked = if window.states.values().any(|s| s.registered) {
+            window.states.iter().filter(|(_, s)| s.registered).map(|(e, _)| *e).collect()
+        } else {
+            crate::assoc::GROUPS.iter().filter(|g| g.default_on).flat_map(|g| g.exts.iter().copied()).collect()
+        };
+        window.stats = catalog.stats().ok();
+        window
+    }
+
+    fn reload_assoc(&mut self) {
+        let reg = crate::assoc::Registry::default();
+        self.states = crate::assoc::all_exts().map(|e| (e, reg.state(e))).collect();
+        self.registered_command = reg.registered_command();
+    }
+
+    /// 勾選和登錄現況不一樣：要按套用
+    fn assoc_dirty(&self) -> bool {
+        self.states.iter().any(|(e, s)| s.registered != self.picked.contains(e))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
     y: f32,
@@ -434,6 +489,9 @@ pub struct App {
     recent_dests: Vec<PathBuf>,
     rename: Option<RenameDialog>,
     dupes: Option<DupesWindow>,
+    settings: Option<SettingsWindow>,
+    /// 背景清除縮圖快取中：完成時送回結果。放在 App 上，清除途中關掉設定視窗也收得到
+    thumb_clearing: Option<Receiver<Result<(), String>>>,
     /// 從縮圖格拖出來、準備丟到資料夾的檔案
     drag_files: Option<Vec<PathBuf>>,
     drop_target: Option<PathBuf>,
@@ -446,6 +504,102 @@ pub struct App {
     paste_key: bool,
     /// 復原堆疊最上面那筆剛才復原失敗過（記堆疊深度）；同一筆再失敗一次就略過它
     undo_failed_at: Option<usize>,
+}
+
+/// 設定視窗的「檔案關聯」分頁
+fn settings_assoc(ui: &mut egui::Ui, window: &mut SettingsWindow) {
+    use crate::assoc::{self, GROUPS};
+    if !cfg!(windows) {
+        ui.label("檔案關聯只支援 Windows。");
+        return;
+    }
+    ui.label("勾選要用 hoSee 開啟的檔案類型，按「套用」登記（只影響目前的使用者，不需要系統管理員權限）。");
+    ui.add_space(4.0);
+    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+        for group in GROUPS {
+            let on = group.exts.iter().filter(|e| window.picked.contains(*e)).count();
+            let mut all = on == group.exts.len();
+            ui.horizontal(|ui| {
+                let response = ui.add(egui::Checkbox::new(&mut all, RichText::new(group.name).strong()).indeterminate(on > 0 && on < group.exts.len()));
+                if response.changed() {
+                    for ext in group.exts {
+                        if all {
+                            window.picked.insert(ext);
+                        } else {
+                            window.picked.remove(ext);
+                        }
+                    }
+                }
+                ui.weak(format!("{on}／{}", group.exts.len()));
+            });
+            ui.indent(group.name, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for ext in group.exts {
+                        let mut checked = window.picked.contains(ext);
+                        let state = window.states.get(ext).copied().unwrap_or_default();
+                        let mut text = RichText::new(format!(".{ext}"));
+                        if state.default {
+                            text = text.color(Color32::from_rgb(140, 210, 140));
+                        }
+                        let response = ui.checkbox(&mut checked, text).on_hover_text(match (state.registered, state.default) {
+                            (_, true) => "已設成預設程式",
+                            (true, false) => "已登記，但預設程式還不是 hoSee",
+                            _ => "還沒登記",
+                        });
+                        if response.changed() {
+                            if checked {
+                                window.picked.insert(ext);
+                            } else {
+                                window.picked.remove(ext);
+                            }
+                        }
+                    }
+                });
+            });
+            ui.add_space(2.0);
+        }
+    });
+    ui.weak("綠色的副檔名表示 hoSee 已經是預設程式。");
+
+    let exe = assoc::current_exe().ok();
+    let stale = match (&window.registered_command, &exe) {
+        (Some(cmd), Some(exe)) => !cmd.eq_ignore_ascii_case(&assoc::open_command(exe)),
+        _ => false,
+    };
+    if stale {
+        ui.colored_label(Color32::from_rgb(255, 200, 90), "目前的關聯指向另一份 hoSee，按「套用」改成這一份。");
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui.add_enabled(window.assoc_dirty() || stale, egui::Button::new("套用")).clicked() {
+            let exts: Vec<&str> = window.picked.iter().copied().collect();
+            let result = exe
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("找不到目前執行檔的位置"))
+                .and_then(|exe| assoc::Registry::default().apply(exe, &exts));
+            window.message = Some(match result {
+                Ok(()) if exts.is_empty() => (false, "已移除 hoSee 的檔案關聯。".to_owned()),
+                Ok(()) => (false, format!("已登記 {} 種副檔名。要設成預設程式，請按「設為預設程式…」在 Windows 設定裡選擇 hoSee。", exts.len())),
+                Err(e) => (true, format!("套用失敗：{e:#}")),
+            });
+            window.reload_assoc();
+        }
+        let registered = window.states.values().any(|s| s.registered);
+        if ui
+            .add_enabled(registered, egui::Button::new("設為預設程式…"))
+            .on_hover_text("開啟 Windows「預設應用程式」設定（Windows 不允許程式自己把自己設成預設）")
+            .on_disabled_hover_text("先按「套用」登記")
+            .clicked()
+        {
+            if let Err(e) = assoc::open_default_apps() {
+                window.message = Some((true, format!("{e:#}")));
+            }
+        }
+        if ui.button("重新讀取").on_hover_text("在 Windows 設定改完預設程式後，按這裡更新顯示").clicked() {
+            window.reload_assoc();
+            window.message = None;
+        }
+    });
 }
 
 // ───────────────────────── 純函式 ─────────────────────────
@@ -835,6 +989,8 @@ impl App {
             recent_dests: Vec::new(),
             rename: None,
             dupes: None,
+            settings: None,
+            thumb_clearing: None,
             drag_files: None,
             drop_target: None,
             watcher: None,
@@ -1855,7 +2011,7 @@ impl App {
 
     /// 有對話框開著：鍵盤與縮圖格的操作要讓給它。
     fn modal_open(&self) -> bool {
-        self.confirm_delete.is_some() || self.transfer.is_some() || self.rename.is_some() || self.dupes.is_some()
+        self.confirm_delete.is_some() || self.transfer.is_some() || self.rename.is_some() || self.dupes.is_some() || self.settings.is_some()
     }
 
     // ── 背景結果 ──
@@ -1951,6 +2107,8 @@ impl App {
             self.copy_to_clipboard();
         } else if paste {
             self.paste_from_clipboard(ctx);
+        } else if ctrl && pressed(Key::Comma) {
+            self.open_settings(SettingsTab::General);
         } else if pressed(Key::F2) {
             self.open_rename();
         } else if alt && pressed(Key::C) {
@@ -2256,11 +2414,192 @@ impl App {
                 }
                 ui.close_menu();
             }
-            let mut auto = self.auto_update_enabled();
-            if ui.checkbox(&mut auto, "啟動時自動檢查更新").changed() {
-                self.catalog.set_config("auto_update", if auto { "1" } else { "0" });
-            }
         }
+        ui.separator();
+        // 其他對話框開著時不開，免得一個 Esc 關掉兩個
+        if item(ui, !self.modal_open(), "設定…", "Ctrl+,") {
+            self.open_settings(SettingsTab::General);
+            ui.close_menu();
+        }
+    }
+
+    fn open_settings(&mut self, tab: SettingsTab) {
+        self.settings = Some(SettingsWindow::new(&self.catalog, tab));
+    }
+
+    /// 設定視窗：一般、檔案關聯、快取三個分頁
+    fn ui_settings(&mut self, ctx: &egui::Context) {
+        let Some(mut window) = self.settings.take() else {
+            return;
+        };
+        let mut open = true;
+        // 下拉選單開著時，Esc 只關選單
+        let mut close = ctx.input(|i| i.key_pressed(Key::Escape)) && !ctx.memory(|m| m.any_popup_open());
+        egui::Window::new("設定")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(560.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(540.0);
+                ui.horizontal(|ui| {
+                    for (tab, label) in [(SettingsTab::General, "一般"), (SettingsTab::Assoc, "檔案關聯"), (SettingsTab::Cache, "快取")] {
+                        if ui.selectable_label(window.tab == tab, label).clicked() {
+                            window.tab = tab;
+                            window.message = None;
+                        }
+                    }
+                });
+                ui.separator();
+                match window.tab {
+                    SettingsTab::General => self.settings_general(ui),
+                    SettingsTab::Assoc => settings_assoc(ui, &mut window),
+                    SettingsTab::Cache => self.settings_cache(ui, &mut window),
+                }
+                if let Some((error, text)) = &window.message {
+                    ui.add_space(4.0);
+                    if *error {
+                        ui.colored_label(Color32::from_rgb(255, 120, 100), text);
+                    } else {
+                        ui.colored_label(Color32::from_rgb(140, 210, 140), text);
+                    }
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("關閉").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if open && !close {
+            self.settings = Some(window);
+        }
+    }
+
+    fn settings_general(&mut self, ui: &mut egui::Ui) {
+        egui::Grid::new("settings_general").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+            ui.label("版本");
+            ui.label(crate::APP_TITLE);
+            ui.end_row();
+
+            ui.label("縮圖大小");
+            let slider = ui.add(egui::Slider::new(&mut self.thumb_size, THUMB_RANGE).suffix(" px").integer());
+            if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                self.catalog.set_config("thumb_size", &format!("{:.0}", self.thumb_size));
+            }
+            ui.end_row();
+
+            ui.label("排序");
+            ui.horizontal(|ui| {
+                let before = (self.sort, self.sort_desc, self.group_by_date);
+                egui::ComboBox::from_id_salt("settings_sort").selected_text(self.sort.label()).width(90.0).show_ui(ui, |ui| {
+                    for key in SortKey::ALL {
+                        ui.selectable_value(&mut self.sort, key, key.label());
+                    }
+                });
+                ui.checkbox(&mut self.sort_desc, "反向");
+                ui.add_enabled(self.sort.is_date(), egui::Checkbox::new(&mut self.group_by_date, "依日期分組"));
+                if before != (self.sort, self.sort_desc, self.group_by_date) {
+                    self.catalog.set_config("sort", self.sort.config());
+                    self.catalog.set_config("sort_desc", if self.sort_desc { "1" } else { "0" });
+                    self.catalog.set_config("group_by_date", if self.group_by_date { "1" } else { "0" });
+                    self.resort();
+                }
+            });
+            ui.end_row();
+
+            if crate::update::ASSET_SUFFIX.is_some() {
+                ui.label("線上更新");
+                let mut auto = self.auto_update_enabled();
+                if ui.checkbox(&mut auto, "啟動時自動檢查更新").changed() {
+                    self.catalog.set_config("auto_update", if auto { "1" } else { "0" });
+                }
+                ui.end_row();
+            }
+        });
+    }
+
+    fn settings_cache(&mut self, ui: &mut egui::Ui, window: &mut SettingsWindow) {
+        let db = self.catalog.path().to_path_buf();
+        egui::Grid::new("settings_cache").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+            ui.label("目錄資料庫");
+            ui.horizontal(|ui| {
+                ui.label(db.display().to_string());
+                if ui.small_button("開啟資料夾").clicked() {
+                    if let Some(parent) = db.parent() {
+                        let _ = std::process::Command::new("explorer.exe").arg(parent).spawn();
+                    }
+                }
+            });
+            ui.end_row();
+            if let Some(stats) = &window.stats {
+                ui.label("資料夾");
+                ui.label(stats.folders.to_string());
+                ui.end_row();
+                ui.label("影像");
+                ui.label(stats.assets.to_string());
+                ui.end_row();
+                ui.label("縮圖");
+                ui.label(format!("{} 張，{}", stats.thumbs, format_size(stats.thumb_bytes)));
+                ui.end_row();
+            }
+        });
+        ui.add_space(6.0);
+        ui.weak("清除縮圖快取不會影響評等；之後進資料夾會重新建縮圖。資料庫檔案不會馬上變小，空出來的空間留給之後的縮圖使用。");
+        // 快取很大時要好幾秒，放到背景做，介面不卡住（結果由 poll_clearing 收）
+        let busy = self.thumb_clearing.is_some();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!busy, egui::Button::new("清除縮圖快取")).clicked() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let catalog = self.catalog.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(catalog.clear_thumbs().map_err(|e| format!("{e:#}")));
+                });
+                self.thumb_clearing = Some(rx);
+                window.message = None;
+            }
+            if busy {
+                ui.spinner();
+                ui.label("正在清除…");
+            }
+        });
+    }
+
+    /// 收背景清除縮圖快取的結果：設定視窗開著就顯示在裡面，關掉了就顯示在狀態列
+    fn poll_clearing(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.thumb_clearing else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("背景作業意外中斷".to_owned()),
+        };
+        self.thumb_clearing = None;
+        let message = match result {
+            Ok(()) => (false, "已清除縮圖快取。".to_owned()),
+            Err(e) => (true, format!("清除縮圖快取失敗：{e}")),
+        };
+        self.reload_thumbs();
+        match &mut self.settings {
+            Some(window) => {
+                window.stats = self.catalog.stats().ok();
+                window.message = Some(message);
+            }
+            None => self.status = message.1,
+        }
+    }
+
+    /// 縮圖快取被清掉後重建畫面上的縮圖：選取與捲動位置不動，背景編目從頭排
+    fn reload_thumbs(&mut self) {
+        self.thumbs.clear();
+        self.loader.next_generation();
+        self.loader.set_background(sort_filter(&self.all_files, self.sort, self.sort_desc, 0).into_iter().map(|f| f.path).collect());
     }
 
     fn auto_update_enabled(&self) -> bool {
@@ -3470,8 +3809,11 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        // 視窗關了就用不到復原了，清掉這個視窗的備份
-        let _ = std::fs::remove_dir_all(fileops::backup_dir());
+        // 視窗關了就用不到復原了，清掉這個視窗的備份。
+        // 測試時同一個行程平行跑好幾個 App、共用這個資料夾，先結束的會刪掉別人的備份，所以不刪
+        if !cfg!(test) {
+            let _ = std::fs::remove_dir_all(fileops::backup_dir());
+        }
     }
 }
 
@@ -3480,6 +3822,7 @@ impl eframe::App for App {
         self.frame_no += 1;
         self.paste_key = crate::clipboard::take_paste_key();
         self.drain_loader(ctx);
+        self.poll_clearing(ctx);
         self.poll_watcher(ctx);
         self.drop_target = None;
 
@@ -3508,6 +3851,7 @@ impl eframe::App for App {
         }
         self.ui_transfer(ctx);
         self.ui_rename(ctx);
+        self.ui_settings(ctx);
         self.ui_update(ctx);
         self.finish_drag(ctx);
         // 放開刪除鍵（或視窗失焦）才解除連發鎖；放在按鍵處理之後，同一格按下又放開也不會卡住，
@@ -3860,6 +4204,80 @@ mod gui_tests {
         h.get_by_label("關閉").click();
         h.run_steps(3);
         assert!(!h.state().update_window);
+    }
+
+    #[test]
+    fn 設定視窗() {
+        let dir = sample_dir("settings");
+        let mut h = harness(&dir, "settings");
+        h.step();
+
+        // Ctrl+, 打開設定，預設在「一般」分頁
+        h.press_key_modifiers(egui::Modifiers::CTRL, Key::Comma);
+        h.run_steps(3);
+        assert!(h.state().settings.is_some());
+        h.get_by_label("啟動時自動檢查更新").click();
+        h.run_steps(2);
+        assert_eq!(h.state().catalog.get_config("auto_update").as_deref(), Some("0"));
+        shot(&mut h, "30_設定_一般");
+
+        // 檔案關聯分頁：列出各組副檔名（只看畫面，不按套用，免得動到真正的登錄）
+        h.get_by_label("檔案關聯").click();
+        h.run_steps(3);
+        h.get_by_label("常用影像");
+        h.get_by_label(".heic");
+        h.get_by_label("設為預設程式…");
+        shot(&mut h, "31_設定_檔案關聯");
+
+        // 快取分頁：清除縮圖快取
+        wait(&mut h, "縮圖建好", thumbs_ready);
+        h.get_by_label("快取").click();
+        h.run_steps(3);
+        h.state_mut().select_one(Some(2));
+        h.get_by_label("清除縮圖快取").click();
+        wait(&mut h, "清除完成", |app| app.thumb_clearing.is_none() && app.settings.as_ref().is_some_and(|w| w.message.is_some()));
+        h.run_steps(2);
+        // 清完縮圖馬上重建，選取不動
+        h.get_by_label("已清除縮圖快取。");
+        assert_eq!(h.state().sel, Some(2));
+        wait(&mut h, "縮圖重建", thumbs_ready);
+        shot(&mut h, "32_設定_快取");
+
+        // 清除途中關掉設定視窗：結果照樣收到，顯示在狀態列
+        h.get_by_label("清除縮圖快取").click();
+        h.run_steps(1);
+        assert!(h.state().thumb_clearing.is_some());
+        h.press_key(Key::Escape);
+        h.run_steps(1);
+        assert!(h.state().settings.is_none());
+        wait(&mut h, "清除完成", |app| app.thumb_clearing.is_none());
+        assert_eq!(h.state().status, "已清除縮圖快取。");
+        wait(&mut h, "縮圖重建", thumbs_ready);
+
+        // 其他對話框開著時，選單的「設定…」不能按
+        h.press_key(Key::F2);
+        h.run_steps(3);
+        assert!(h.state().rename.is_some());
+        h.press_key_modifiers(egui::Modifiers::CTRL, Key::Comma);
+        h.run_steps(3);
+        assert!(h.state().settings.is_none(), "改名框開著時快捷鍵不開設定");
+        h.press_key(Key::Escape);
+        h.run_steps(3);
+
+        // 一般分頁打開排序下拉選單，Esc 只關選單
+        h.press_key_modifiers(egui::Modifiers::CTRL, Key::Comma);
+        h.run_steps(3);
+        let ctx = h.ctx.clone();
+        ctx.memory_mut(|m| m.open_popup(egui::Id::new("測試用的下拉選單")));
+        h.press_key(Key::Escape);
+        h.step();
+        assert!(h.state().settings.is_some(), "Esc 關下拉選單時設定視窗要留著");
+        ctx.memory_mut(|m| m.close_popup());
+
+        // Esc 關閉
+        h.press_key(Key::Escape);
+        h.run_steps(3);
+        assert!(h.state().settings.is_none());
     }
 
     #[test]
