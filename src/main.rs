@@ -4,6 +4,7 @@
 mod app;
 mod assoc;
 mod clipboard;
+mod dragout;
 mod dupes;
 mod archive;
 mod exifedit;
@@ -138,12 +139,17 @@ fn main() -> Result<()> {
     let start = args.first().map(|a| absolute(a));
     let catalog = Arc::new(Catalog::open(&Catalog::default_path())?);
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(APP_TITLE)
+        .with_inner_size([1360.0, 860.0])
+        .with_min_inner_size([640.0, 400.0])
+        .with_drag_and_drop(true);
+    // 視窗與工作列的圖示；解不開就沿用預設圖示，不傳空圖示給系統
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(APP_TITLE)
-            .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([640.0, 400.0])
-            .with_drag_and_drop(true),
+        viewport,
         #[cfg(windows)]
         event_loop_builder: Some(Box::new(|builder| {
             use winit::platform::windows::EventLoopBuilderExtWindows;
