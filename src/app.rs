@@ -3880,7 +3880,7 @@ impl eframe::App for App {
 
         // 把檔案或資料夾拖進視窗就開啟
         let dropped = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
-        let own = dropped.as_ref().is_some_and(|p| self.own_drop.as_ref().is_some_and(|own| own.contains(p)));
+        let own = dropped.as_ref().is_some_and(|p| self.own_drop.as_ref().is_some_and(|own| own.iter().any(|o| fileops::same_path(o, p))));
         if dropped.is_some() {
             self.own_drop = None;
         }

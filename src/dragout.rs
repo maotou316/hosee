@@ -39,13 +39,18 @@ mod imp {
     }
 
     /// 游標底下是不是本程式的視窗（看實際最上層的視窗，蓋在 hoSee 上的檔案總管不算）。
+    /// 視窗不在前景時回 true：不開始拖出。
     pub fn cursor_over_own_window() -> bool {
+        let own = unsafe { GetActiveWindow() };
+        own.0.is_null() || cursor_over(own)
+    }
+
+    fn cursor_over(own: HWND) -> bool {
         const GA_ROOT: u32 = 2;
         unsafe {
-            let own = GetActiveWindow();
             let mut pt = POINT::default();
             if own.0.is_null() || GetCursorPos(&mut pt).is_err() {
-                return true;
+                return false;
             }
             let under = WindowFromPoint(pt);
             !under.0.is_null() && GetAncestor(under, GA_ROOT) == own
@@ -113,8 +118,10 @@ mod imp {
             let data: IDataObject = unsafe { SHCreateDataObject(None, Some(&items), None::<&IDataObject>)? };
             let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
             // 拖放來源給 None：由系統提供，順便有檔案總管那種拖曳縮圖
-            let mut effect = unsafe { SHDoDragDrop(Some(GetActiveWindow()), &data, None::<&IDropSource>, allowed)? };
-            if effect != DROPEFFECT_NONE && cursor_over_own_window() {
+            // 先記下自己的視窗：拖放途中切到別的程式後，GetActiveWindow 會變成 null
+            let own = unsafe { GetActiveWindow() };
+            let mut effect = unsafe { SHDoDragDrop(Some(own), &data, None::<&IDropSource>, allowed)? };
+            if effect != DROPEFFECT_NONE && cursor_over(own) {
                 return Ok(Outcome::Own);
             }
             if effect == DROPEFFECT_NONE {
