@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 pub const APP_NAME: &str = "hoSee";
 pub const PROGID_IMAGE: &str = "hoSee.Image";
 pub const PROGID_ARCHIVE: &str = "hoSee.Archive";
-const EXE_NAME: &str = "hosee.exe";
+const DEFAULT_EXE_NAME: &str = "hosee.exe";
 
 /// 設定頁上的一組副檔名；`default_on` 是第一次打開設定頁時預設勾選的
 pub struct Group {
@@ -86,15 +86,22 @@ pub struct Registry {
     pub app_key: String,
     pub registered_apps: String,
     pub file_exts: String,
+    /// 執行檔的檔名（`Applications\<檔名>` 用）：Release 下載的檔名帶版本號，OTA 也沿用，所以不能寫死
+    pub exe_name: String,
 }
 
 impl Default for Registry {
     fn default() -> Self {
+        let exe_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| DEFAULT_EXE_NAME.to_owned());
         Self {
             classes: r"Software\Classes".into(),
             app_key: r"Software\hoSee".into(),
             registered_apps: r"Software\RegisteredApplications".into(),
             file_exts: r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts".into(),
+            exe_name,
         }
     }
 }
@@ -160,7 +167,7 @@ mod imp {
         }
 
         fn application(&self) -> String {
-            format!(r"{}\Applications\{EXE_NAME}", self.classes)
+            format!(r"{}\Applications\{}", self.classes, self.exe_name)
         }
 
         /// 各副檔名目前的狀態
@@ -168,12 +175,12 @@ mod imp {
             let progid = progid_for(ext);
             let registered = open_read(&format!(r"{}\OpenWithProgids", self.ext_key(ext)))
                 .is_some_and(|k| k.get_raw_value(progid).is_ok());
-            // Windows 11 新版改寫 UserChoiceLatest，舊的 UserChoice 可能留著舊值，所以新的優先
-            let choice = ["UserChoiceLatest", "UserChoice"].iter().find_map(|name| {
+            // Windows 11 新版寫在 UserChoiceLatest\ProgId 子機碼，舊的 UserChoice 可能留著舊值，所以新的優先
+            let choice = [r"UserChoiceLatest\ProgId", "UserChoiceLatest", "UserChoice"].iter().find_map(|name| {
                 open_read(&format!(r"{}\.{ext}\{name}", self.file_exts)).and_then(|k| k.get_value::<String, _>("ProgId").ok())
             });
             let default = choice.is_some_and(|id| {
-                id.eq_ignore_ascii_case(progid) || id.eq_ignore_ascii_case(&format!(r"Applications\{EXE_NAME}"))
+                id.eq_ignore_ascii_case(progid) || id.eq_ignore_ascii_case(&format!(r"Applications\{}", self.exe_name))
             });
             ExtState { registered, default }
         }
@@ -187,17 +194,19 @@ mod imp {
 
         /// 讓 `exts` 剛好是登記的副檔名：清單外的取消登記，清單內的（重新）登記並指到 `exe`。
         /// 清單是空的就把 hoSee 的登錄全部清掉。
+        /// 先登記、成功了才取消清單外的，寫入中途失敗時原本的關聯還在。
         pub fn apply(&self, exe: &Path, exts: &[&str]) -> Result<()> {
+            if !exts.is_empty() {
+                self.register_app(exe)?;
+                for ext in exts {
+                    self.register_ext(ext)?;
+                }
+            }
             for ext in all_exts().filter(|e| !exts.contains(e)) {
                 self.unregister_ext(ext);
             }
             if exts.is_empty() {
                 self.remove_app();
-            } else {
-                self.register_app(exe)?;
-                for ext in exts {
-                    self.register_ext(ext)?;
-                }
             }
             notify_shell();
             Ok(())
@@ -288,23 +297,28 @@ pub fn open_default_apps() -> Result<()> {
     anyhow::bail!("檔案關聯只支援 Windows")
 }
 
-/// 命令列 `--associate [副檔名…]`：沒給副檔名就登記預設勾選的那幾組
+/// 命令列 `--associate [副檔名…]`：追加登記（已登記的保留），沒給副檔名就加上預設勾選的那幾組
 pub fn run_cli(args: &[String]) -> Result<()> {
     let reg = Registry::default();
     let exe = current_exe()?;
-    let exts: Vec<&str> = if args.is_empty() {
-        GROUPS.iter().filter(|g| g.default_on).flat_map(|g| g.exts.iter().copied()).collect()
-    } else {
-        let wanted: Vec<String> = args.iter().map(|a| a.trim_start_matches('.').to_ascii_lowercase()).collect();
-        if let Some(bad) = wanted.iter().find(|w| !all_exts().any(|e| e == w.as_str())) {
-            anyhow::bail!("不支援關聯 .{bad}");
-        }
-        all_exts().filter(|e| wanted.iter().any(|w| w == e)).collect()
-    };
+    let added = cli_exts(args)?;
+    let exts: Vec<&str> = all_exts().filter(|e| added.contains(e) || reg.state(e).registered).collect();
     reg.apply(&exe, &exts)?;
     println!("已登記 {} 種副檔名：{}", exts.len(), exts.join(" "));
     println!("要設成預設程式，請到 Windows「設定 → 應用程式 → 預設應用程式 → {APP_NAME}」選擇。");
     Ok(())
+}
+
+/// 命令列給的副檔名（可帶點、不分大小寫）；沒給就是預設勾選的那幾組
+fn cli_exts(args: &[String]) -> Result<Vec<&'static str>> {
+    if args.is_empty() {
+        return Ok(GROUPS.iter().filter(|g| g.default_on).flat_map(|g| g.exts.iter().copied()).collect());
+    }
+    let wanted: Vec<String> = args.iter().map(|a| a.trim_start_matches('.').to_ascii_lowercase()).collect();
+    if let Some(bad) = wanted.iter().find(|w| !all_exts().any(|e| e == w.as_str())) {
+        anyhow::bail!("不支援關聯 .{bad}");
+    }
+    Ok(all_exts().filter(|e| wanted.iter().any(|w| w == e)).collect())
 }
 
 /// 命令列 `--unassociate`：清掉 hoSee 的所有關聯
@@ -334,6 +348,7 @@ mod tests {
                 app_key: format!(r"{root}\hoSee"),
                 registered_apps: format!(r"{root}\RegisteredApplications"),
                 file_exts: format!(r"{root}\FileExts"),
+                exe_name: "hosee-9.9.9-windows-x64.exe".into(),
             };
             Self { root, reg }
         }
@@ -356,6 +371,15 @@ mod tests {
         }
         assert_eq!(progid_for("cbz"), PROGID_ARCHIVE);
         assert_eq!(progid_for("jpg"), PROGID_IMAGE);
+    }
+
+    #[test]
+    fn 命令列副檔名() {
+        assert_eq!(cli_exts(&[".JPG".into(), "cbz".into()]).unwrap(), vec!["jpg", "cbz"]);
+        assert!(cli_exts(&["exe".into()]).is_err());
+        assert!(cli_exts(&[r"..\x".into()]).is_err());
+        let default = cli_exts(&[]).unwrap();
+        assert!(default.contains(&"jpg") && !default.contains(&"cr2") && !default.contains(&"zip"));
     }
 
     #[test]
@@ -396,6 +420,22 @@ mod tests {
             .unwrap();
         assert_eq!(reg.state("jpg"), ExtState { registered: true, default: true });
 
+        // Windows 11 新版：UserChoiceLatest\ProgId 子機碼才是現況，舊的 UserChoice 留著過時的值
+        let png_choice = |name: &str, progid: &str| {
+            RegKey::predef(HKEY_CURRENT_USER)
+                .create_subkey(format!(r"{}\.png\{name}", reg.file_exts))
+                .unwrap()
+                .0
+                .set_value("ProgId", &progid)
+                .unwrap();
+        };
+        png_choice("UserChoice", "Other.Viewer");
+        png_choice(r"UserChoiceLatest\ProgId", r"Applications\hosee-9.9.9-windows-x64.exe");
+        assert!(reg.state("png").default);
+        png_choice("UserChoice", PROGID_IMAGE);
+        png_choice(r"UserChoiceLatest\ProgId", "Other.Viewer");
+        assert!(!reg.state("png").default);
+
         // 改選：拿掉 png、加 gif
         reg.apply(&exe, &["jpg", "gif", "cbz"]).unwrap();
         assert!(!reg.state("png").registered);
@@ -409,7 +449,7 @@ mod tests {
         assert_eq!(reg.registered_command(), None);
         assert!(t.key(r"Classes\hoSee.Image").is_none());
         assert!(t.key("hoSee").is_none());
-        assert!(t.key(r"Classes\Applications\hosee.exe").is_none());
+        assert!(t.key(r"Classes\Applications\hosee-9.9.9-windows-x64.exe").is_none());
         assert!(t.key("RegisteredApplications").unwrap().get_value::<String, _>(APP_NAME).is_err());
         let other = t.key(r"Classes\.jpg\OpenWithProgids").unwrap();
         assert!(other.get_raw_value("Other.Viewer").is_ok());

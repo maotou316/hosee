@@ -40,7 +40,7 @@ hosee — 看圖軟體
   hosee --info <影像檔>     顯示尺寸與 EXIF
   hosee --stats             顯示目錄資料庫統計
   hosee --update            檢查並下載安裝新版
-  hosee --associate [副檔名…]  登記成影像檔的開啟程式（沒給副檔名就登記常用格式）
+  hosee --associate [副檔名…]  追加登記成影像檔的開啟程式（沒給副檔名就加常用格式）
   hosee --unassociate       移除檔案關聯
   hosee --version           顯示版本
 ";

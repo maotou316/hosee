@@ -212,8 +212,10 @@ struct SettingsWindow {
     /// 已登記的開啟指令；和目前執行檔不同時提示重新套用
     registered_command: Option<String>,
     stats: Option<crate::catalog::Stats>,
-    /// 最近一次操作的結果：(是不是錯誤, 訊息)
+    /// 最近一次操作的結果：（是不是錯誤，訊息）
     message: Option<(bool, String)>,
+    /// 背景清除縮圖快取中：完成時送回結果
+    clearing: Option<Receiver<Result<(), String>>>,
 }
 
 impl SettingsWindow {
@@ -225,6 +227,7 @@ impl SettingsWindow {
             registered_command: None,
             stats: None,
             message: None,
+            clearing: None,
         };
         window.reload_assoc();
         // 還沒登記過任何副檔名：先勾常用的，按套用就好
@@ -2413,7 +2416,8 @@ impl App {
             }
         }
         ui.separator();
-        if item(ui, true, "設定…", "Ctrl+,") {
+        // 其他對話框開著時不開，免得一個 Esc 關掉兩個
+        if item(ui, !self.modal_open(), "設定…", "Ctrl+,") {
             self.open_settings(SettingsTab::General);
             ui.close_menu();
         }
@@ -2429,7 +2433,8 @@ impl App {
             return;
         };
         let mut open = true;
-        let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+        // 下拉選單開著時，Esc 只關選單
+        let mut close = ctx.input(|i| i.key_pressed(Key::Escape)) && !ctx.memory(|m| m.any_popup_open());
         egui::Window::new("設定")
             .collapsible(false)
             .resizable(false)
@@ -2543,19 +2548,47 @@ impl App {
         });
         ui.add_space(6.0);
         ui.weak("清除縮圖快取不會影響評等；之後進資料夾會重新建縮圖。");
-        if ui.button("清除縮圖快取").clicked() {
-            window.message = Some(match self.catalog.clear_thumbs() {
-                Ok(()) => {
-                    let dir = self.dir.clone();
-                    if !dir.as_os_str().is_empty() && self.mode == Mode::Manage {
-                        self.load_dir(&dir);
-                    }
-                    (false, "已清除縮圖快取。".to_owned())
+        // 快取很大時要好幾秒，放到背景做，介面不卡住
+        if let Some(rx) = &window.clearing {
+            match rx.try_recv() {
+                Ok(result) => {
+                    window.clearing = None;
+                    window.message = Some(match result {
+                        Ok(()) => (false, "已清除縮圖快取。".to_owned()),
+                        Err(e) => (true, format!("清除失敗：{e}")),
+                    });
+                    self.reload_thumbs();
+                    window.stats = self.catalog.stats().ok();
                 }
-                Err(e) => (true, format!("清除失敗：{e:#}")),
-            });
-            window.stats = self.catalog.stats().ok();
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => window.clearing = None,
+            }
         }
+        let busy = window.clearing.is_some();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!busy, egui::Button::new("清除縮圖快取")).clicked() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let catalog = self.catalog.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(catalog.clear_thumbs().map_err(|e| format!("{e:#}")));
+                });
+                window.clearing = Some(rx);
+                window.message = None;
+            }
+            if busy {
+                ui.spinner();
+                ui.label("正在清除…");
+            }
+        });
+    }
+
+    /// 縮圖快取被清掉後重建畫面上的縮圖：選取與捲動位置不動，背景編目從頭排
+    fn reload_thumbs(&mut self) {
+        self.thumbs.clear();
+        self.loader.next_generation();
+        self.loader.set_background(sort_filter(&self.all_files, self.sort, self.sort_desc, 0).into_iter().map(|f| f.path).collect());
     }
 
     fn auto_update_enabled(&self) -> bool {
@@ -4185,12 +4218,38 @@ mod gui_tests {
         wait(&mut h, "縮圖建好", thumbs_ready);
         h.get_by_label("快取").click();
         h.run_steps(3);
+        h.state_mut().select_one(Some(2));
         h.get_by_label("清除縮圖快取").click();
-        h.run_steps(3);
-        // 清完會重新進目前的資料夾，縮圖馬上重建
+        wait(&mut h, "清除完成", |app| app.settings.as_ref().is_some_and(|w| w.clearing.is_none() && w.message.is_some()));
+        h.run_steps(2);
+        // 清完縮圖馬上重建，選取不動
         h.get_by_label("已清除縮圖快取。");
+        assert_eq!(h.state().sel, Some(2));
         wait(&mut h, "縮圖重建", thumbs_ready);
         shot(&mut h, "32_設定_快取");
+
+        // 其他對話框開著時，選單的「設定…」不能按
+        h.press_key(Key::Escape);
+        h.run_steps(3);
+        assert!(h.state().settings.is_none());
+        h.press_key(Key::F2);
+        h.run_steps(3);
+        assert!(h.state().rename.is_some());
+        h.press_key_modifiers(egui::Modifiers::CTRL, Key::Comma);
+        h.run_steps(3);
+        assert!(h.state().settings.is_none(), "改名框開著時快捷鍵不開設定");
+        h.press_key(Key::Escape);
+        h.run_steps(3);
+
+        // 一般分頁打開排序下拉選單，Esc 只關選單
+        h.press_key_modifiers(egui::Modifiers::CTRL, Key::Comma);
+        h.run_steps(3);
+        let ctx = h.ctx.clone();
+        ctx.memory_mut(|m| m.open_popup(egui::Id::new("測試用的下拉選單")));
+        h.press_key(Key::Escape);
+        h.step();
+        assert!(h.state().settings.is_some(), "Esc 關下拉選單時設定視窗要留著");
+        ctx.memory_mut(|m| m.close_popup());
 
         // Esc 關閉
         h.press_key(Key::Escape);

@@ -361,7 +361,8 @@ impl Catalog {
     pub fn clear_thumbs(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM thumb_tier", [])?;
-        conn.execute_batch("VACUUM")?;
+        // 縮回檔案要獨占資料庫；另一個 hoSee 正開著時會失敗，縮圖已經清掉了，不算失敗
+        let _ = conn.execute_batch("VACUUM");
         Ok(())
     }
 
