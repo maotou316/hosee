@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod assoc;
 mod clipboard;
 mod dupes;
 mod archive;
@@ -39,6 +40,8 @@ hosee — 看圖軟體
   hosee --info <影像檔>     顯示尺寸與 EXIF
   hosee --stats             顯示目錄資料庫統計
   hosee --update            檢查並下載安裝新版
+  hosee --associate [副檔名…]  登記成影像檔的開啟程式（沒給副檔名就登記常用格式）
+  hosee --unassociate       移除檔案關聯
   hosee --version           顯示版本
 ";
 
@@ -112,6 +115,8 @@ fn main() -> Result<()> {
                 return scan::print_stats(&catalog);
             }
             "--update" => return update::run_cli(),
+            "--associate" => return assoc::run_cli(&args[1..]),
+            "--unassociate" => return assoc::run_cli_remove(),
             "-V" | "--version" => {
                 println!("{APP_TITLE}");
                 return Ok(());

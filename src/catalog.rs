@@ -77,6 +77,7 @@ pub struct Stats {
 
 pub struct Catalog {
     conn: Mutex<Connection>,
+    path: PathBuf,
 }
 
 /// 拆成（資料夾路徑, 檔名），兩者合起來是資產的鍵。
@@ -117,7 +118,7 @@ impl Catalog {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self { conn: Mutex::new(conn), path: db_path.to_path_buf() })
     }
 
     /// 預設位置：`%LOCALAPPDATA%\hosee\catalog.db`。
@@ -351,6 +352,19 @@ impl Catalog {
         );
     }
 
+    /// 資料庫檔案的位置
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 清掉所有縮圖快取（評等、拍攝時間等其他資料保留），並把檔案縮回來。
+    pub fn clear_thumbs(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM thumb_tier", [])?;
+        conn.execute_batch("VACUUM")?;
+        Ok(())
+    }
+
     pub fn stats(&self) -> Result<Stats> {
         let conn = self.conn.lock().unwrap();
         let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0));
@@ -454,6 +468,15 @@ mod tests {
     fn 設定可讀寫() {
         let cat = Catalog::open(&temp_db("config")).unwrap();
         assert_eq!(cat.get_config("last_dir"), None);
+        // 清除縮圖快取：縮圖沒了，評等留著
+        let p = Path::new(r"D:\q\a.jpg");
+        cat.put_thumb(p, 0, 1, 1, (8, 8), (8, 8), 80, b"x").unwrap();
+        cat.set_rating(p, 4).unwrap();
+        assert_eq!(cat.stats().unwrap().thumbs, 1);
+        cat.clear_thumbs().unwrap();
+        assert_eq!(cat.stats().unwrap().thumbs, 0);
+        assert!(cat.get_thumb(p, 0, 1, 1).is_none());
+        assert_eq!(cat.ratings(Path::new(r"D:\q")).get("a.jpg"), Some(&4));
         cat.set_config("last_dir", "C:\\a");
         cat.set_config("last_dir", "C:\\b");
         assert_eq!(cat.get_config("last_dir").as_deref(), Some("C:\\b"));
