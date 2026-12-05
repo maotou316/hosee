@@ -20,7 +20,7 @@ thread_local! {
     };
 }
 
-fn factory() -> Result<IWICImagingFactory> {
+pub(crate) fn factory() -> Result<IWICImagingFactory> {
     COM.with(|_| {});
     unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.context("無法建立 WIC")
 }

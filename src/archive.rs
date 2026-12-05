@@ -60,7 +60,8 @@ pub fn list(archive: &Path) -> Result<Vec<Entry>> {
         if inner.split('/').any(|part| part.is_empty() || part == "." || part == "..") || inner.contains(':') {
             continue;
         }
-        if crate::decode::is_supported(Path::new(&inner)) && !inner.split('/').any(|p| p == "__MACOSX") {
+        // 影片要從真實檔案播放，壓縮檔裡的不列
+        if crate::decode::is_supported(Path::new(&inner)) && !crate::decode::is_video(Path::new(&inner)) && !inner.split('/').any(|p| p == "__MACOSX") {
             out.push(Entry { inner, size: entry.size() });
         }
     }

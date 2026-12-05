@@ -16,6 +16,11 @@ mod meta;
 mod scan;
 mod update;
 #[cfg(windows)]
+mod video;
+#[cfg(not(windows))]
+#[path = "video_stub.rs"]
+mod video;
+#[cfg(windows)]
 mod wic;
 
 use std::path::PathBuf;

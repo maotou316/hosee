@@ -149,6 +149,13 @@ fn build_thumbs(catalog: &Catalog, path: &Path, size: u64, mtime: i64) -> Result
     drop(img);
     // 小縮圖從大縮圖再縮一次，不必重解原圖
     let small = DynamicImage::ImageRgb8(decode::thumbnail_rgb(&large, Tier::Small.side()));
+    // 影片先記下長度再存縮圖：別的執行緒一看到縮圖就會來查長度，晚存會查不到
+    #[cfg(windows)]
+    if decode::is_video(path) {
+        if let Some(ms) = crate::video::duration_ms(path) {
+            let _ = catalog.put_duration(path, size, mtime, ms);
+        }
+    }
     for (t, thumb) in [(Tier::Small, &small), (Tier::Large, &large)] {
         let rgb = thumb.as_rgb8().expect("thumbnail_rgb 一定回傳 RGB");
         let jpeg = decode::encode_jpeg(rgb, THUMB_QUALITY)?;

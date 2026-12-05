@@ -57,6 +57,13 @@ CREATE TABLE IF NOT EXISTS phash(
     mtime    INTEGER NOT NULL,
     hash     INTEGER NOT NULL
 );
+-- 影片長度（毫秒），做縮圖時順便記下，縮圖格右下角顯示
+CREATE TABLE IF NOT EXISTS duration(
+    asset_id INTEGER PRIMARY KEY REFERENCES asset(asset_id) ON DELETE CASCADE,
+    size     INTEGER NOT NULL,
+    mtime    INTEGER NOT NULL,
+    ms       INTEGER NOT NULL
+);
 ";
 
 /// 快取命中的縮圖。
@@ -333,6 +340,28 @@ impl Catalog {
 
     pub fn put_phash(&self, path: &Path, size: u64, mtime: i64, hash: u64) -> Result<()> {
         self.put_stamped("phash", "hash", path, size, mtime, Some(hash as i64))
+    }
+
+    /// 影片長度（毫秒）；沒記過或檔案改過就是 None。
+    pub fn get_duration(&self, path: &Path, size: u64, mtime: i64) -> Option<u64> {
+        let (dir, name) = split(path)?;
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT d.ms FROM duration d
+               JOIN asset a ON a.asset_id = d.asset_id
+               JOIN folder f ON f.folder_id = a.folder_id
+              WHERE f.path = ?1 AND a.name = ?2 AND d.size = ?3 AND d.mtime = ?4",
+            params![dir, name, size as i64, mtime],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .map(|ms| ms.max(0) as u64)
+    }
+
+    pub fn put_duration(&self, path: &Path, size: u64, mtime: i64, ms: u64) -> Result<()> {
+        self.put_stamped("duration", "ms", path, size, mtime, Some(ms as i64))
     }
 
     pub fn get_config(&self, key: &str) -> Option<String> {
