@@ -227,7 +227,6 @@ mod imp {
         }
 
         fn register_app(&self, exe: &Path) -> Result<()> {
-            self.remove_stale_application();
             let command = open_command(exe);
             let icon = format!("\"{}\",0", exe.display());
             for (progid, name) in [(PROGID_IMAGE, "hoSee 影像"), (PROGID_ARCHIVE, "hoSee 漫畫壓縮檔")] {
@@ -244,6 +243,8 @@ mod imp {
             caps.set_value("ApplicationName", &APP_NAME)?;
             caps.set_value("ApplicationDescription", &"看圖軟體：縮圖秒開、快速檢視")?;
             caps.set_value("ApplicationIcon", &icon)?;
+            // 新的都寫好了才清舊檔名的，中途失敗時舊的還能用
+            self.remove_stale_application();
             create(&self.app_key)?.set_value("ExeName", &self.exe_name)?;
             create(&self.registered_apps)?.set_value(APP_NAME, &self.capabilities())?;
             Ok(())

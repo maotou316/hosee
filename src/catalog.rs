@@ -357,14 +357,11 @@ impl Catalog {
         &self.path
     }
 
-    /// 清掉所有縮圖快取（評等、拍攝時間等其他資料保留），並把檔案縮回來。
+    /// 清掉所有縮圖快取（評等、拍攝時間等其他資料保留）。
+    /// 不做 VACUUM：WAL 模式下它整段佔著寫鎖，背景編目與介面的寫入會卡住甚至失敗；
+    /// 空出來的頁面之後重建縮圖時會重複使用。
     pub fn clear_thumbs(&self) -> Result<()> {
         self.conn.lock().unwrap().execute("DELETE FROM thumb_tier", [])?;
-        // 縮回檔案很久：另開連線做，不佔住共用連線，介面還能讀寫評等、縮圖。
-        // 要獨占資料庫，另一個 hoSee 正開著時會失敗；縮圖已經清掉了，不算失敗
-        if let Ok(conn) = Connection::open(&self.path) {
-            let _ = conn.execute_batch("VACUUM");
-        }
         Ok(())
     }
 

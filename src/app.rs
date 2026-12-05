@@ -3809,8 +3809,11 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        // 視窗關了就用不到復原了，清掉這個視窗的備份
-        let _ = std::fs::remove_dir_all(fileops::backup_dir());
+        // 視窗關了就用不到復原了，清掉這個視窗的備份。
+        // 測試時同一個行程平行跑好幾個 App、共用這個資料夾，先結束的會刪掉別人的備份，所以不刪
+        if !cfg!(test) {
+            let _ = std::fs::remove_dir_all(fileops::backup_dir());
+        }
     }
 }
 
