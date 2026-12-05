@@ -496,8 +496,8 @@ pub struct App {
     drag_files: Option<Vec<PathBuf>>,
     /// 拖出視窗的拖放結束後，下一格補送「左鍵放開」給 egui（放開的訊息被系統的拖放迴圈吃掉了）
     release_pointer: Option<Pos2>,
-    /// 最近一次拖出視窗結束的那一格：之後幾格 winit 補送的「拖進來」是自己的檔案被放回來，不開啟
-    dragout_frame: Option<u64>,
+    /// 拖出去又放回自己視窗的檔案：winit 接著會補送「拖進來」，收到這些路徑時略過一次，不開啟
+    own_drop: Option<Vec<PathBuf>>,
     drop_target: Option<PathBuf>,
     /// 監看目前資料夾：外部新增、刪除、修改檔案時自動重新整理
     watcher: Option<notify::RecommendedWatcher>,
@@ -997,7 +997,7 @@ impl App {
             thumb_clearing: None,
             drag_files: None,
             release_pointer: None,
-            dragout_frame: None,
+            own_drop: None,
             drop_target: None,
             watcher: None,
             watch_rx: None,
@@ -3799,19 +3799,20 @@ impl App {
             return;
         }
         // 拖出視窗：交給系統拖放，放到檔案總管、桌面或其他程式（壓縮檔內的檔案沒有實體路徑，不能拖出去）
-        let outside = || crate::dragout::cursor_in_client().is_some_and(|(_, _, inside)| !inside);
-        if !cfg!(test) && !self.in_archive() && ctx.input(|i| i.pointer.primary_down()) && outside() {
+        if !cfg!(test) && !self.in_archive() && ctx.input(|i| i.pointer.primary_down()) && !crate::dragout::cursor_over_own_window() {
             let files = self.drag_files.take().unwrap_or_default();
             let result = crate::dragout::drag_files(&files);
             // 放開的位置換成 egui 座標，補送放開事件時用
             let ppp = ctx.pixels_per_point();
-            self.release_pointer = Some(crate::dragout::cursor_in_client().map_or(Pos2::ZERO, |(x, y, _)| pos2(x as f32 / ppp, y as f32 / ppp)));
-            self.dragout_frame = Some(self.frame_no);
+            self.release_pointer = Some(crate::dragout::cursor_in_client().map_or(Pos2::ZERO, |(x, y)| pos2(x as f32 / ppp, y as f32 / ppp)));
+            self.own_drop = matches!(result, Ok(crate::dragout::Outcome::Own)).then(|| files.clone());
             self.status = match result {
                 Ok(crate::dragout::Outcome::Copied) => format!("已把 {} 個檔案拖放複製出去", files.len()),
                 Ok(crate::dragout::Outcome::Moved) => format!("已把 {} 個檔案拖放移動出去", files.len()),
                 Ok(crate::dragout::Outcome::Linked) => format!("已為 {} 個檔案建立捷徑", files.len()),
-                Ok(crate::dragout::Outcome::None) => "拖放結束，沒有檔案被複製或移動".to_owned(),
+                Ok(crate::dragout::Outcome::Own) => "放回原視窗，已取消拖放".to_owned(),
+                // 也可能是對方在背景處理，檔案稍後才出現
+                Ok(crate::dragout::Outcome::None) => "拖放結束".to_owned(),
                 Err(e) => format!("無法拖出檔案：{e:#}"),
             };
             // 移走的檔案由資料夾監看更新；這裡再重新整理一次，免得監看漏掉
@@ -3878,8 +3879,12 @@ impl eframe::App for App {
         self.drop_target = None;
 
         // 把檔案或資料夾拖進視窗就開啟
-        let own_drop = self.dragout_frame.is_some_and(|f| self.frame_no <= f + 10);
-        if let Some(path) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())).filter(|_| !own_drop) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
+        let own = dropped.as_ref().is_some_and(|p| self.own_drop.as_ref().is_some_and(|own| own.contains(p)));
+        if dropped.is_some() {
+            self.own_drop = None;
+        }
+        if let Some(path) = dropped.filter(|_| !own) {
             if path.is_dir() || archive::is_archive(&path) {
                 if self.mode == Mode::View {
                     self.leave_view(ctx);

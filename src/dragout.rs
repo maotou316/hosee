@@ -10,6 +10,8 @@ pub enum Outcome {
     Copied,
     Moved,
     Linked,
+    /// 放回 hoSee 自己的視窗（winit 會收下並回 COPY，其實什麼都沒做；它補送的「拖進來」要略過）
+    Own,
     /// 取消，或放在不收檔案的地方
     None,
 }
@@ -18,39 +20,51 @@ pub enum Outcome {
 mod imp {
     use super::*;
     use windows::core::{HSTRING, PCWSTR};
-    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows::Win32::System::Ole::{
         IDropSource, ReleaseStgMedium, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
     };
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHCreateDataObject, SHDoDragDrop};
-    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
     extern "system" {
         fn GetActiveWindow() -> HWND;
         fn ScreenToClient(hwnd: HWND, point: *mut POINT) -> i32;
+        fn WindowFromPoint(point: POINT) -> HWND;
+        fn GetAncestor(hwnd: HWND, flags: u32) -> HWND;
     }
 
-    /// 游標在本程式視窗工作區內的位置（實體像素）；視窗不在前景時是 None。
-    /// 拖曳中滑鼠被視窗攔住，egui 看不準視窗外的位置，直接問系統。
-    pub fn cursor_in_client() -> Option<(i32, i32, bool)> {
+    /// 游標底下是不是本程式的視窗（看實際最上層的視窗，蓋在 hoSee 上的檔案總管不算）。
+    pub fn cursor_over_own_window() -> bool {
+        const GA_ROOT: u32 = 2;
+        unsafe {
+            let own = GetActiveWindow();
+            let mut pt = POINT::default();
+            if own.0.is_null() || GetCursorPos(&mut pt).is_err() {
+                return true;
+            }
+            let under = WindowFromPoint(pt);
+            !under.0.is_null() && GetAncestor(under, GA_ROOT) == own
+        }
+    }
+
+    /// 游標在本程式視窗工作區的座標（實體像素）；視窗不在前景時是 None。
+    pub fn cursor_in_client() -> Option<(i32, i32)> {
         unsafe {
             let hwnd = GetActiveWindow();
             if hwnd.0.is_null() {
                 return None;
             }
-            let (mut pt, mut rect) = (POINT::default(), RECT::default());
+            let mut pt = POINT::default();
             GetCursorPos(&mut pt).ok()?;
-            // 用工作區而不是 GetWindowRect：視窗矩形含看不見的縮放邊框，最大化時還比螢幕大
-            GetClientRect(hwnd, &mut rect).ok()?;
             if ScreenToClient(hwnd, &mut pt) == 0 {
                 return None;
             }
-            let inside = pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom;
-            Some((pt.x, pt.y, inside))
+            Some((pt.x, pt.y))
         }
     }
 
@@ -70,7 +84,7 @@ mod imp {
                 let Ok(mut medium) = data.GetData(&fmt) else { continue };
                 let hglobal = medium.u.hGlobal;
                 let ptr = GlobalLock(hglobal) as *const u32;
-                let effect = if ptr.is_null() { 0 } else { ptr.read_unaligned() };
+                let effect = if ptr.is_null() || GlobalSize(hglobal) < 4 { 0 } else { ptr.read_unaligned() };
                 let _ = GlobalUnlock(hglobal);
                 ReleaseStgMedium(&mut medium);
                 if effect != 0 {
@@ -100,9 +114,8 @@ mod imp {
             let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
             // 拖放來源給 None：由系統提供，順便有檔案總管那種拖曳縮圖
             let mut effect = unsafe { SHDoDragDrop(Some(GetActiveWindow()), &data, None::<&IDropSource>, allowed)? };
-            // 放回自己的視窗不算（winit 會收下並回 COPY，其實什麼都沒做）
-            if cursor_in_client().is_some_and(|(_, _, inside)| inside) {
-                return Ok(Outcome::None);
+            if effect != DROPEFFECT_NONE && cursor_over_own_window() {
+                return Ok(Outcome::Own);
             }
             if effect == DROPEFFECT_NONE {
                 effect = performed_effect(&data);
@@ -127,12 +140,15 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::*;
-    pub fn cursor_in_client() -> Option<(i32, i32, bool)> {
+    pub fn cursor_in_client() -> Option<(i32, i32)> {
         None
+    }
+    pub fn cursor_over_own_window() -> bool {
+        true
     }
     pub fn drag_files(_: &[PathBuf]) -> Result<Outcome> {
         anyhow::bail!("這個平台不支援")
     }
 }
 
-pub use imp::{cursor_in_client, drag_files};
+pub use imp::{cursor_in_client, cursor_over_own_window, drag_files};
