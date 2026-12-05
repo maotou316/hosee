@@ -138,7 +138,8 @@ fn main() -> Result<()> {
             .with_title(APP_TITLE)
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([640.0, 400.0])
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default()),
         #[cfg(windows)]
         event_loop_builder: Some(Box::new(|builder| {
             use winit::platform::windows::EventLoopBuilderExtWindows;
