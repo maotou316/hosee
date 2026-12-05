@@ -359,10 +359,12 @@ impl Catalog {
 
     /// 清掉所有縮圖快取（評等、拍攝時間等其他資料保留），並把檔案縮回來。
     pub fn clear_thumbs(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM thumb_tier", [])?;
-        // 縮回檔案要獨占資料庫；另一個 hoSee 正開著時會失敗，縮圖已經清掉了，不算失敗
-        let _ = conn.execute_batch("VACUUM");
+        self.conn.lock().unwrap().execute("DELETE FROM thumb_tier", [])?;
+        // 縮回檔案很久：另開連線做，不佔住共用連線，介面還能讀寫評等、縮圖。
+        // 要獨占資料庫，另一個 hoSee 正開著時會失敗；縮圖已經清掉了，不算失敗
+        if let Ok(conn) = Connection::open(&self.path) {
+            let _ = conn.execute_batch("VACUUM");
+        }
         Ok(())
     }
 

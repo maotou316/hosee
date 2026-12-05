@@ -212,7 +212,22 @@ mod imp {
             Ok(())
         }
 
+        /// 上次登記時的執行檔檔名（`Software\hoSee` 的 ExeName）；只認單純的 `*.exe` 檔名，免得刪到別的機碼
+        fn recorded_exe_name(&self) -> Option<String> {
+            open_read(&self.app_key)
+                .and_then(|k| k.get_value::<String, _>("ExeName").ok())
+                .filter(|n| !n.is_empty() && !n.contains(['\\', '/']) && n.to_ascii_lowercase().ends_with(".exe"))
+        }
+
+        /// 執行檔改過名（例如另外下載了帶新版本號的 exe）：舊檔名的 `Applications\<舊檔名>` 清掉
+        fn remove_stale_application(&self) {
+            if let Some(old) = self.recorded_exe_name().filter(|old| !old.eq_ignore_ascii_case(&self.exe_name)) {
+                delete_tree(&format!(r"{}\Applications\{old}", self.classes));
+            }
+        }
+
         fn register_app(&self, exe: &Path) -> Result<()> {
+            self.remove_stale_application();
             let command = open_command(exe);
             let icon = format!("\"{}\",0", exe.display());
             for (progid, name) in [(PROGID_IMAGE, "hoSee 影像"), (PROGID_ARCHIVE, "hoSee 漫畫壓縮檔")] {
@@ -229,6 +244,7 @@ mod imp {
             caps.set_value("ApplicationName", &APP_NAME)?;
             caps.set_value("ApplicationDescription", &"看圖軟體：縮圖秒開、快速檢視")?;
             caps.set_value("ApplicationIcon", &icon)?;
+            create(&self.app_key)?.set_value("ExeName", &self.exe_name)?;
             create(&self.registered_apps)?.set_value(APP_NAME, &self.capabilities())?;
             Ok(())
         }
@@ -251,6 +267,7 @@ mod imp {
         }
 
         fn remove_app(&self) {
+            self.remove_stale_application();
             for progid in [PROGID_IMAGE, PROGID_ARCHIVE] {
                 delete_tree(&format!(r"{}\{progid}", self.classes));
             }
@@ -443,13 +460,31 @@ mod tests {
         assert!(t.key(r"Classes\.png").is_none(), "空掉的 .png 機碼要清掉");
         assert!(t.key(r"hoSee\Capabilities\FileAssociations").unwrap().get_value::<String, _>(".png").is_err());
 
+        // 執行檔換了檔名再套用：舊檔名的 Applications 清掉
+        let old_app = r"Classes\Applications\hosee-9.9.9-windows-x64.exe";
+        assert!(t.key(old_app).is_some());
+        let renamed = Registry { exe_name: "hosee-10.0.0-windows-x64.exe".into(), ..reg.clone() };
+        renamed.apply(&exe, &["jpg", "gif", "cbz"]).unwrap();
+        assert!(t.key(old_app).is_none(), "舊檔名的 Applications 要清掉");
+        assert!(t.key(r"Classes\Applications\hosee-10.0.0-windows-x64.exe\SupportedTypes").is_some());
+        // 記錄的檔名被竄改成路徑：不照著刪
+        assert!(t.key("hoSee").is_some());
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(&reg.app_key, winreg::enums::KEY_WRITE)
+            .unwrap()
+            .set_value("ExeName", &r"..\..\Classes")
+            .unwrap();
+        renamed.apply(&exe, &["jpg", "gif", "cbz"]).unwrap();
+        assert!(t.key("Classes").is_some());
+        let reg = &renamed;
+
         // 全部取消：hoSee 自己的機碼清光，別人的值留著
         reg.apply(&exe, &[]).unwrap();
         assert!(!reg.state("jpg").registered);
         assert_eq!(reg.registered_command(), None);
         assert!(t.key(r"Classes\hoSee.Image").is_none());
         assert!(t.key("hoSee").is_none());
-        assert!(t.key(r"Classes\Applications\hosee-9.9.9-windows-x64.exe").is_none());
+        assert!(t.key(r"Classes\Applications\hosee-10.0.0-windows-x64.exe").is_none());
         assert!(t.key("RegisteredApplications").unwrap().get_value::<String, _>(APP_NAME).is_err());
         let other = t.key(r"Classes\.jpg\OpenWithProgids").unwrap();
         assert!(other.get_raw_value("Other.Viewer").is_ok());

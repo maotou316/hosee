@@ -214,8 +214,6 @@ struct SettingsWindow {
     stats: Option<crate::catalog::Stats>,
     /// 最近一次操作的結果：（是不是錯誤，訊息）
     message: Option<(bool, String)>,
-    /// 背景清除縮圖快取中：完成時送回結果
-    clearing: Option<Receiver<Result<(), String>>>,
 }
 
 impl SettingsWindow {
@@ -227,7 +225,6 @@ impl SettingsWindow {
             registered_command: None,
             stats: None,
             message: None,
-            clearing: None,
         };
         window.reload_assoc();
         // 還沒登記過任何副檔名：先勾常用的，按套用就好
@@ -493,6 +490,8 @@ pub struct App {
     rename: Option<RenameDialog>,
     dupes: Option<DupesWindow>,
     settings: Option<SettingsWindow>,
+    /// 背景清除縮圖快取中：完成時送回結果。放在 App 上，清除途中關掉設定視窗也收得到
+    thumb_clearing: Option<Receiver<Result<(), String>>>,
     /// 從縮圖格拖出來、準備丟到資料夾的檔案
     drag_files: Option<Vec<PathBuf>>,
     drop_target: Option<PathBuf>,
@@ -991,6 +990,7 @@ impl App {
             rename: None,
             dupes: None,
             settings: None,
+            thumb_clearing: None,
             drag_files: None,
             drop_target: None,
             watcher: None,
@@ -2548,25 +2548,8 @@ impl App {
         });
         ui.add_space(6.0);
         ui.weak("清除縮圖快取不會影響評等；之後進資料夾會重新建縮圖。");
-        // 快取很大時要好幾秒，放到背景做，介面不卡住
-        if let Some(rx) = &window.clearing {
-            match rx.try_recv() {
-                Ok(result) => {
-                    window.clearing = None;
-                    window.message = Some(match result {
-                        Ok(()) => (false, "已清除縮圖快取。".to_owned()),
-                        Err(e) => (true, format!("清除失敗：{e}")),
-                    });
-                    self.reload_thumbs();
-                    window.stats = self.catalog.stats().ok();
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ui.ctx().request_repaint_after(Duration::from_millis(100));
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => window.clearing = None,
-            }
-        }
-        let busy = window.clearing.is_some();
+        // 快取很大時要好幾秒，放到背景做，介面不卡住（結果由 poll_clearing 收）
+        let busy = self.thumb_clearing.is_some();
         ui.horizontal(|ui| {
             if ui.add_enabled(!busy, egui::Button::new("清除縮圖快取")).clicked() {
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -2574,7 +2557,7 @@ impl App {
                 std::thread::spawn(move || {
                     let _ = tx.send(catalog.clear_thumbs().map_err(|e| format!("{e:#}")));
                 });
-                window.clearing = Some(rx);
+                self.thumb_clearing = Some(rx);
                 window.message = None;
             }
             if busy {
@@ -2582,6 +2565,34 @@ impl App {
                 ui.label("正在清除…");
             }
         });
+    }
+
+    /// 收背景清除縮圖快取的結果：設定視窗開著就顯示在裡面，關掉了就顯示在狀態列
+    fn poll_clearing(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.thumb_clearing else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("背景作業意外中斷".to_owned()),
+        };
+        self.thumb_clearing = None;
+        let message = match result {
+            Ok(()) => (false, "已清除縮圖快取。".to_owned()),
+            Err(e) => (true, format!("清除縮圖快取失敗：{e}")),
+        };
+        self.reload_thumbs();
+        match &mut self.settings {
+            Some(window) => {
+                window.stats = self.catalog.stats().ok();
+                window.message = Some(message);
+            }
+            None => self.status = message.1,
+        }
     }
 
     /// 縮圖快取被清掉後重建畫面上的縮圖：選取與捲動位置不動，背景編目從頭排
@@ -3808,6 +3819,7 @@ impl eframe::App for App {
         self.frame_no += 1;
         self.paste_key = crate::clipboard::take_paste_key();
         self.drain_loader(ctx);
+        self.poll_clearing(ctx);
         self.poll_watcher(ctx);
         self.drop_target = None;
 
@@ -4220,7 +4232,7 @@ mod gui_tests {
         h.run_steps(3);
         h.state_mut().select_one(Some(2));
         h.get_by_label("清除縮圖快取").click();
-        wait(&mut h, "清除完成", |app| app.settings.as_ref().is_some_and(|w| w.clearing.is_none() && w.message.is_some()));
+        wait(&mut h, "清除完成", |app| app.thumb_clearing.is_none() && app.settings.as_ref().is_some_and(|w| w.message.is_some()));
         h.run_steps(2);
         // 清完縮圖馬上重建，選取不動
         h.get_by_label("已清除縮圖快取。");
@@ -4228,10 +4240,18 @@ mod gui_tests {
         wait(&mut h, "縮圖重建", thumbs_ready);
         shot(&mut h, "32_設定_快取");
 
-        // 其他對話框開著時，選單的「設定…」不能按
+        // 清除途中關掉設定視窗：結果照樣收到，顯示在狀態列
+        h.get_by_label("清除縮圖快取").click();
+        h.run_steps(1);
+        assert!(h.state().thumb_clearing.is_some());
         h.press_key(Key::Escape);
-        h.run_steps(3);
+        h.run_steps(1);
         assert!(h.state().settings.is_none());
+        wait(&mut h, "清除完成", |app| app.thumb_clearing.is_none());
+        assert_eq!(h.state().status, "已清除縮圖快取。");
+        wait(&mut h, "縮圖重建", thumbs_ready);
+
+        // 其他對話框開著時，選單的「設定…」不能按
         h.press_key(Key::F2);
         h.run_steps(3);
         assert!(h.state().rename.is_some());
