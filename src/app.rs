@@ -1500,6 +1500,15 @@ impl App {
         self.video_tex = None;
     }
 
+    /// 要刪除、改名、搬移的檔案正在播放的話先停掉，播放器開著檔案時這些操作會因為共用違規失敗。
+    fn release_video<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
+        if let Some((playing, _)) = &self.player {
+            if paths.into_iter().any(|p| p == playing.as_path()) {
+                self.stop_video();
+            }
+        }
+    }
+
     fn video_player(&self) -> Option<&crate::video::Player> {
         self.player.as_ref().map(|(_, p)| p)
     }
@@ -1527,8 +1536,15 @@ impl App {
     }
 
     fn set_video_volume(&mut self, volume: f32) {
+        self.apply_video_volume(volume, true);
+    }
+
+    /// `persist` 為 false 時只調播放器不存設定（拖音量滑桿途中，放開才存）。
+    fn apply_video_volume(&mut self, volume: f32, persist: bool) {
         self.video_volume = volume.clamp(0.0, 1.0);
-        self.catalog.set_config("video_volume", &format!("{:.2}", self.video_volume));
+        if persist {
+            self.catalog.set_config("video_volume", &format!("{:.2}", self.video_volume));
+        }
         // 調音量就是想聽到聲音，順便取消靜音
         if self.video_muted && self.video_volume > 0.0 {
             self.set_video_muted(false);
@@ -1575,8 +1591,9 @@ impl App {
                     }
                     let mut v = current_volume;
                     ui.spacing_mut().slider_width = 90.0;
-                    if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false)).on_hover_text("音量（↑／↓）").changed() {
-                        volume = Some(v);
+                    let r = ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false)).on_hover_text("音量（↑／↓）");
+                    if r.changed() || r.drag_stopped() {
+                        volume = Some((v, !r.dragged()));
                     }
                     ui.separator();
                     let mut pos = status.position.min(duration);
@@ -1597,8 +1614,8 @@ impl App {
         if let (Some(pos), Some(player)) = (seek, self.video_player()) {
             player.seek(pos);
         }
-        if let Some(v) = volume {
-            self.set_video_volume(v);
+        if let Some((v, persist)) = volume {
+            self.apply_video_volume(v, persist);
         }
         if let Some(m) = mute {
             self.set_video_muted(m);
@@ -1845,6 +1862,7 @@ impl App {
             return;
         }
         let ratings = self.ratings_of(std::slice::from_ref(&path));
+        self.release_video([path.as_path()]);
         if let Err(e) = remove_paths(std::slice::from_ref(&path), how) {
             self.status = format!("刪除失敗：{e}");
             return;
@@ -1959,6 +1977,9 @@ impl App {
         if mode == Transfer::Move && self.refuse_in_archive() {
             return;
         }
+        if mode == Transfer::Move {
+            self.release_video(paths.iter().map(PathBuf::as_path));
+        }
         let (done, errors) = fileops::transfer(&paths, &dest, mode, &archive::read);
         for (from, to) in &done {
             match mode {
@@ -2052,6 +2073,7 @@ impl App {
         if plan.is_empty() {
             return;
         }
+        self.release_video(plan.iter().map(|(from, _)| from.as_path()));
         match fileops::apply_moves(&plan) {
             Ok(()) => {
                 for (from, to) in &plan {
@@ -4525,10 +4547,11 @@ mod gui_tests {
     #[test]
     fn 播放影片() {
         let dir = sample_dir("video");
-        crate::video::write_test_video(&dir.join("clip.mp4"), 320, 180, 2).unwrap();
+        // 檔名故意帶 # 和 %：播放器吃網址，這些字元不能被誤解
+        let clip = dir.join("clip #1 50%.mp4");
+        crate::video::write_test_video(&clip, 320, 180, 2).unwrap();
         let mut h = harness(&dir, "video");
         wait(&mut h, "縮圖", thumbs_ready);
-        let clip = dir.join("clip.mp4");
         assert!(h.state().files.iter().any(|f| f.path == clip), "影片要列在縮圖格");
         assert!(h.state().thumbs.get(&clip).is_some_and(|s| s.tex.is_some()), "影片要有縮圖");
         // 縮圖畫出來之後會查長度，顯示在右下角
@@ -4582,6 +4605,14 @@ mod gui_tests {
         h.press_key(Key::Escape);
         h.run_steps(2);
         assert!(h.state().mode == Mode::Manage && h.state().player.is_none());
+
+        // 播放中直接刪除：要先放開檔案，不能因為共用違規刪不掉
+        let idx = h.state().files.iter().position(|f| f.path == clip).unwrap();
+        h.state_mut().show_image(&ctx, idx);
+        wait(&mut h, "再次播放", |app| app.video_player().is_some_and(|p| p.status().has_video));
+        h.state_mut().delete_file(&ctx, clip.clone(), Removal::Permanent);
+        h.run_steps(2);
+        assert!(!clip.exists(), "播放中的影片要刪得掉：{}", h.state().status);
     }
 
     /// 手動檢查：`HOSEE_VIDEO_DIR=<影片資料夾> HOSEE_GUI_SHOTS=<截圖資料夾> cargo test --release 手動播放 -- --ignored`，

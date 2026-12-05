@@ -21,7 +21,7 @@ use windows::Win32::System::Threading::SetEvent;
 
 /// 當成影片處理的副檔名（小寫、不含點）。
 pub const EXTENSIONS: &[&str] = &[
-    "mp4", "m4v", "mov", "mkv", "avi", "wmv", "asf", "webm", "3gp", "3g2", "mts", "m2ts", "ts", "mpg", "mpeg",
+    "mp4", "m4v", "mov", "mkv", "avi", "wmv", "asf", "webm", "3gp", "3g2", "mts", "m2ts", "mpg", "mpeg",
 ];
 
 
@@ -111,8 +111,27 @@ unsafe fn display_area(types: &[&IMFMediaType], width: u32, height: u32) -> (u32
     (0, 0, width, height)
 }
 
+/// 惡意或損毀的檔案可能宣稱超大畫面，超過這個像素數就不解（16384 × 16384）。
+const MAX_PIXELS: u64 = 16384 * 16384;
+
+/// 像素長寬比（寬:高）；沒標或不合理就當方形像素。
+fn pixel_aspect(t: &IMFMediaType) -> (u32, u32) {
+    let packed = unsafe { t.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO) }.unwrap_or(0);
+    let (num, den) = ((packed >> 32) as u32, packed as u32);
+    if num == 0 || den == 0 || num == den || num / den > 4 || den / num > 4 {
+        (1, 1)
+    } else {
+        (num, den)
+    }
+}
+
+/// 把存的寬度換成顯示寬度（非方形像素的影片，例如 AVCHD 1440×1080 要顯示成 1920×1080）。
+fn display_width(width: u32, (num, den): (u32, u32)) -> u32 {
+    ((width as u64 * num as u64 / den as u64) as u32).max(1)
+}
+
 /// 取一格當縮圖：影片長度 10% 的位置（最多 30 秒處），太短就取第一格。
-/// 回傳（已轉正的畫面, 轉正後的影片尺寸）。`max_side` 只是上限，畫面不會放大。
+/// 回傳（已轉正的畫面，轉正後的影片尺寸）。`max_side` 只是上限，畫面不會放大。
 pub fn frame(path: &Path, max_side: Option<u32>) -> Result<(DynamicImage, (u32, u32))> {
     startup()?;
     unsafe {
@@ -126,6 +145,11 @@ pub fn frame(path: &Path, max_side: Option<u32>) -> Result<(DynamicImage, (u32, 
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         let native = reader.GetNativeMediaType(stream, 0).ok();
         let rotation = native.as_ref().and_then(|t| t.GetUINT32(&MF_MT_VIDEO_ROTATION).ok()).unwrap_or(0);
+        if let Some(packed) = native.as_ref().and_then(|t| t.GetUINT64(&MF_MT_FRAME_SIZE).ok()) {
+            if (packed >> 32) * (packed & 0xffff_ffff) > MAX_PIXELS {
+                bail!("影片畫面太大（{} × {}）", packed >> 32, packed as u32);
+            }
+        }
         let wanted = MFCreateMediaType()?;
         wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
@@ -159,12 +183,23 @@ pub fn frame(path: &Path, max_side: Option<u32>) -> Result<(DynamicImage, (u32, 
         if width == 0 || height == 0 {
             bail!("影片畫面尺寸是 0");
         }
-        let stride = current.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s| s as i32).unwrap_or(width as i32 * 4);
+        if width as u64 * height as u64 > MAX_PIXELS {
+            bail!("影片畫面太大（{width} × {height}）");
+        }
+        // 沒標 stride 時照 MF 對這個格式的慣例算（RGB32 是由下往上，stride 為負）
+        let stride = match current.GetUINT32(&MF_MT_DEFAULT_STRIDE) {
+            Ok(s) => s as i32,
+            Err(_) => MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.data1, width)?,
+        };
         let buffer = sample.ConvertToContiguousBuffer()?;
         let mut ptr = std::ptr::null_mut();
         let mut len = 0u32;
         buffer.Lock(&mut ptr, None, Some(&mut len))?;
-        let pixels = bgra_to_rgba(std::slice::from_raw_parts(ptr, len as usize), width, height, stride);
+        let pixels = if ptr.is_null() || len == 0 {
+            Err(anyhow::anyhow!("解碼器沒給畫面資料"))
+        } else {
+            bgra_to_rgba(std::slice::from_raw_parts(ptr, len as usize), width, height, stride)
+        };
         let _ = buffer.Unlock();
         let mut img = DynamicImage::ImageRgba8(pixels?);
         let mut types = vec![&current];
@@ -172,6 +207,10 @@ pub fn frame(path: &Path, max_side: Option<u32>) -> Result<(DynamicImage, (u32, 
         let (x, y, w, h) = display_area(&types, width, height);
         if (w, h) != (width, height) {
             img = img.crop_imm(x, y, w, h);
+        }
+        let aspect = native.as_ref().map(pixel_aspect).unwrap_or((1, 1));
+        if aspect != (1, 1) {
+            img = img.resize_exact(display_width(w, aspect), h, image::imageops::FilterType::Triangle);
         }
         img = match turns_from_rotation(rotation) {
             1 => img.rotate90(),
@@ -200,14 +239,32 @@ pub fn duration_ms(path: &Path) -> Option<u64> {
     }
 }
 
-/// 影片的轉向（逆時針度數）與檔案裡存的畫面尺寸（還沒轉正），播放時用來把畫面轉正；讀不到就當 0。
-fn rotation_of(path: &Path) -> (u32, (u32, u32)) {
+/// 播放時要自己補的幾何資訊：轉向（MF 的度數）、檔案裡存的畫面尺寸（還沒轉正）、像素長寬比。
+#[derive(Clone, Copy)]
+struct Geometry {
+    rotation: u32,
+    stored: (u32, u32),
+    aspect: (u32, u32),
+}
+
+/// 讀不到就當沒轉向、方形像素。
+fn geometry_of(path: &Path) -> Geometry {
+    let fallback = Geometry { rotation: 0, stored: (0, 0), aspect: (1, 1) };
     unsafe {
-        let Ok(reader) = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None) else { return (0, (0, 0)) };
-        let Ok(native) = reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0) else { return (0, (0, 0)) };
+        let Ok(reader) = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None) else { return fallback };
+        let Ok(native) = reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0) else { return fallback };
         let packed = native.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
-        (native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0), ((packed >> 32) as u32, packed as u32))
+        Geometry {
+            rotation: native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0),
+            stored: ((packed >> 32) as u32, packed as u32),
+            aspect: pixel_aspect(&native),
+        }
     }
+}
+
+/// 播放器回報的尺寸是不是已經寬高對調（播放器自己轉正了）；H.264 的高度可能補到 16 的倍數，容許一點差距。
+fn already_turned((cx, cy): (u32, u32), stored: (u32, u32)) -> bool {
+    cx != cy && cx.abs_diff(stored.1) <= 16 && cy.abs_diff(stored.0) <= 16 && cx.abs_diff(stored.0) > 16
 }
 
 // ── 播放 ──
@@ -238,6 +295,8 @@ enum Cmd {
 
 struct Shared {
     status: Status,
+    /// UI 送出、背景還沒處理的跳轉數；大於 0 時背景不要用播放器的舊位置蓋掉 UI 先顯示的新位置
+    pending_seeks: u32,
     /// 背景執行緒解出、UI 還沒拿走的最新一格（已轉正）
     frame: Option<RgbaImage>,
 }
@@ -252,7 +311,7 @@ pub struct Player {
 impl Player {
     /// 開始播放（自動播放）。`max_side` 是畫面貼圖最長邊的上限，大影片會在解碼端縮小。
     pub fn open(path: &Path, ctx: eframe::egui::Context, max_side: u32, volume: f64, muted: bool) -> Self {
-        let shared = Arc::new(Mutex::new(Shared { status: Status::default(), frame: None }));
+        let shared = Arc::new(Mutex::new(Shared { status: Status::default(), pending_seeks: 0, frame: None }));
         let (tx, rx) = mpsc::channel();
         let path = path.to_path_buf();
         let thread_shared = shared.clone();
@@ -307,7 +366,11 @@ impl Player {
         let max = if status.duration.is_finite() && status.duration > 0.0 { status.duration } else { f64::MAX };
         let seconds = seconds.clamp(0.0, max);
         // UI 先顯示新位置，拖進度條時才不會跳回舊位置
-        self.shared.lock().unwrap().status.position = seconds;
+        {
+            let mut guard = self.shared.lock().unwrap();
+            guard.status.position = seconds;
+            guard.pending_seeks += 1;
+        }
         self.send(Cmd::Seek(seconds));
     }
 
@@ -324,8 +387,15 @@ impl Drop for Player {
     fn drop(&mut self) {
         // 關掉指令通道，背景執行緒就會關閉播放器並結束
         self.tx = None;
+        // 等它放開檔案（接著可能要刪除、改名），但慢速磁碟或卡住的解碼器不能拖住畫面：最多等 1.5 秒
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -361,8 +431,7 @@ fn error_text(code: u16) -> String {
 /// 背景執行緒：擁有 Media Engine，處理指令、把新的畫面複製出來給 UI。
 fn run(path: &Path, ctx: &eframe::egui::Context, max_side: u32, volume: f64, muted: bool, shared: &Mutex<Shared>, rx: Receiver<Cmd>) -> Result<()> {
     startup()?;
-    let (rotation, stored) = rotation_of(path);
-    let turns = turns_from_rotation(rotation);
+    let geometry = geometry_of(path);
     unsafe {
         let factory: IMFMediaEngineClassFactory =
             CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER).context("無法建立影片播放器")?;
@@ -374,7 +443,7 @@ fn run(path: &Path, ctx: &eframe::egui::Context, max_side: u32, volume: f64, mut
         // 沒給 DXGI 裝置時是軟體模式，畫面可以直接轉到 WIC 點陣圖；87 = DXGI_FORMAT_B8G8R8A8_UNORM
         attrs.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, 87)?;
         let engine = factory.CreateInstance(0, &attrs).context("無法建立影片播放器")?;
-        let result = drive(&engine, path, ctx, max_side, volume, muted, (turns, stored), shared, rx);
+        let result = drive(&engine, path, ctx, max_side, volume, muted, geometry, shared, rx);
         let _ = engine.Shutdown();
         result
     }
@@ -388,21 +457,29 @@ unsafe fn drive(
     max_side: u32,
     volume: f64,
     muted: bool,
-    (mut turns, stored): (u8, (u32, u32)),
+    geometry: Geometry,
     shared: &Mutex<Shared>,
     rx: Receiver<Cmd>,
 ) -> Result<()> {
+    let mut turns = turns_from_rotation(geometry.rotation);
     let _ = engine.SetVolume(volume);
     let _ = engine.SetMuted(muted);
     engine.SetAutoPlay(true)?;
-    engine.SetSource(&BSTR::from(path.to_string_lossy().as_ref())).context("無法開啟影片")?;
+    // SetSource 吃的是網址，檔名有 # ? % 會被誤解；改成自己開檔交給播放器，網址只當格式提示
+    let stream = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, &HSTRING::from(path.as_os_str()))
+        .context("無法開啟影片")?;
+    let ex: IMFMediaEngineEx = engine.cast().context("系統的影片播放器太舊")?;
+    ex.SetSourceFromByteStream(&stream, &BSTR::from(path.to_string_lossy().as_ref())).context("無法開啟影片")?;
 
     let wic = crate::wic::factory()?;
     // 轉出畫面用的點陣圖與它的大小（解碼端縮放後的大小，還沒轉正）
     let mut target: Option<(IWICBitmap, u32, u32)> = None;
     let mut last_repaint = Instant::now();
+    let mut playing_now = true;
     loop {
-        match rx.recv_timeout(Duration::from_millis(4)) {
+        // 播放中每 4ms 看一次有沒有新畫面；暫停或播完就放慢，指令來了還是會馬上醒
+        let wait = if playing_now || target.is_none() { 4 } else { 50 };
+        match rx.recv_timeout(Duration::from_millis(wait)) {
             Ok(Cmd::Play) => {
                 if engine.IsEnded().as_bool() {
                     let _ = engine.SetCurrentTime(0.0);
@@ -414,6 +491,8 @@ unsafe fn drive(
             }
             Ok(Cmd::Seek(t)) => {
                 let _ = engine.SetCurrentTime(t);
+                let mut guard = shared.lock().unwrap();
+                guard.pending_seeks = guard.pending_seeks.saturating_sub(1);
             }
             Ok(Cmd::Volume(v)) => {
                 let _ = engine.SetVolume(v);
@@ -440,8 +519,16 @@ unsafe fn drive(
             let (mut cx, mut cy) = (0u32, 0u32);
             if engine.GetNativeVideoSize(Some(&mut cx), Some(&mut cy)).is_ok() && cx > 0 && cy > 0 {
                 // 播放器自己已經轉正的話（回報的尺寸寬高對調了），就不要再轉一次
-                if turns % 2 == 1 && cx != cy && (cx, cy) == (stored.1, stored.0) {
+                let turned = turns % 2 == 1 && already_turned((cx, cy), geometry.stored);
+                if turned {
                     turns = 0;
+                }
+                // 非方形像素：播放器通常已經回報顯示尺寸；還是存的寬度的話才自己拉寬（TransferVideoFrame 會照目標大小縮放）
+                if geometry.aspect != (1, 1) {
+                    let raw = if turned { &mut cy } else { &mut cx };
+                    if raw.abs_diff(geometry.stored.0) <= 16 {
+                        *raw = display_width(*raw, geometry.aspect);
+                    }
                 }
                 let (w, h) = fit((cx, cy), max_side.max(64));
                 let bitmap = wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppBGRA, WICBitmapCacheOnLoad)?;
@@ -472,12 +559,14 @@ unsafe fn drive(
         }
 
         let mut guard = shared.lock().unwrap();
+        let guard_pending = guard.pending_seeks;
+        playing_now = !guard.status.paused && !guard.status.ended;
         let status = &mut guard.status;
         let before = (status.paused, status.ended, status.ready);
         status.ready = ready;
         status.paused = engine.IsPaused().as_bool();
         status.ended = engine.IsEnded().as_bool();
-        if !engine.IsSeeking().as_bool() {
+        if guard_pending == 0 && !engine.IsSeeking().as_bool() {
             status.position = engine.GetCurrentTime();
         }
         status.duration = engine.GetDuration();
@@ -502,6 +591,9 @@ unsafe fn copy_bitmap(bitmap: &IWICBitmap, w: u32, h: u32) -> Result<RgbaImage> 
     let mut size = 0u32;
     let mut ptr = std::ptr::null_mut();
     lock.GetDataPointer(&mut size, &mut ptr)?;
+    if ptr.is_null() || size == 0 {
+        bail!("點陣圖沒有資料");
+    }
     bgra_to_rgba(std::slice::from_raw_parts(ptr, size as usize), w, h, stride as i32)
 }
 
@@ -600,6 +692,26 @@ mod tests {
                 Err(e) => println!("{}: 失敗 {e:#}", path.display()),
             }
         }
+    }
+
+    #[test]
+    fn 播放器已轉正的判斷容許補列() {
+        // 存的是 1920×1080 直拍（轉 90 度），播放器回報 1080×1920：已經轉正
+        assert!(already_turned((1080, 1920), (1920, 1080)));
+        // 存的尺寸補成 1088 也一樣
+        assert!(already_turned((1080, 1920), (1920, 1088)));
+        // 回報的還是原本方向：沒轉
+        assert!(!already_turned((1920, 1080), (1920, 1080)));
+        assert!(!already_turned((1920, 1088), (1920, 1080)));
+        // 正方形分不出來，當成沒轉
+        assert!(!already_turned((1080, 1080), (1080, 1080)));
+    }
+
+    #[test]
+    fn 非方形像素換成顯示寬度() {
+        assert_eq!(display_width(1440, (4, 3)), 1920);
+        assert_eq!(display_width(720, (32, 27)), 853);
+        assert_eq!(display_width(1920, (1, 1)), 1920);
     }
 
     #[test]

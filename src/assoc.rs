@@ -58,7 +58,7 @@ pub const GROUPS: &[Group] = &[
     // 影片多半已經有慣用的播放器，預設不勾
     Group {
         name: "影片",
-        exts: &["mp4", "m4v", "mov", "mkv", "avi", "wmv", "asf", "webm", "3gp", "3g2", "mts", "m2ts", "ts", "mpg", "mpeg"],
+        exts: &["mp4", "m4v", "mov", "mkv", "avi", "wmv", "asf", "webm", "3gp", "3g2", "mts", "m2ts", "mpg", "mpeg"],
         default_on: false,
     },
 ];
