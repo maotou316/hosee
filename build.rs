@@ -6,8 +6,9 @@ fn main() {
         res.set_icon("assets/hosee.ico");
         res.set("ProductName", "hoSee");
         res.set("FileDescription", "hoSee 看圖軟體");
+        // 圖示只是外觀：沒裝 Windows SDK（rc.exe）時照樣能建置與測試，只是 exe 沒有圖示
         if let Err(e) = res.compile() {
-            panic!("嵌入程式圖示失敗（需要 Windows SDK 的 rc.exe）：{e}");
+            println!("cargo:warning=沒有嵌入程式圖示（需要 Windows SDK 的 rc.exe）：{e}");
         }
     }
 }
